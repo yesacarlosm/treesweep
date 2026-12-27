@@ -39,9 +39,13 @@ impl Widths {
     }
 }
 
-/// One line per item. The warning comes first, so a narrow window cannot cut it off.
+/// One line per item. The warning and the size come first, so a narrow window cannot cut them off.
 fn row(item: &Item, widths: Widths) -> String {
-    let text = details(item, widths.name);
+    let freed = match item.kind {
+        Kind::StaleRecords => String::new(),
+        _ => size(item.freed_bytes),
+    };
+    let text = format!("{freed:>7}  {}", details(item, widths.name));
     if widths.caution == 0 {
         return text;
     }
@@ -65,9 +69,9 @@ fn details(item: &Item, name_width: usize) -> String {
             }
         },
     );
-    let mut line = format!("{name}  {idle:>8}  {:>8}", size(item.freed_bytes));
+    let mut line = format!("{name}  {idle:>8}");
     if item.listed_bytes > item.freed_bytes + item.freed_bytes / 10 + 1_000_000 {
-        line.push_str(&format!(" of {}", size(item.listed_bytes)));
+        line.push_str(&format!("  ({} listed)", size(item.listed_bytes)));
     }
     if let Some(tool) = &item.tool {
         line.push_str(&format!("  {tool}"));
@@ -110,7 +114,7 @@ pub fn print_list(report: &Report) {
         size(total(&ticked))
     );
     println!(
-        "Sizes show what deleting really frees; \"of\" is the size the folder appears to have."
+        "Sizes show what deleting really frees; \"listed\" is the size the folder appears to have."
     );
 }
 
@@ -258,7 +262,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn narrow_window_should_still_show_the_warning() {
+    fn narrow_window_should_still_show_the_warning_and_size() {
         let mut item = Item::new(
             Kind::Worktree,
             "a-repository/with-a-very-long-worktree-name".into(),
@@ -266,7 +270,8 @@ mod tests {
             PathBuf::new(),
         );
         item.caution = Some("2 UNCOMMITTED".into());
-        let line = tick_row(&item, Widths::of(&[&item]), 40);
-        assert!(line.contains("2 UNCOMMITTED"), "{line}");
+        item.freed_bytes = 348_000_000;
+        let line = tick_row(&item, Widths::of(&[&item]), 50);
+        assert!(line.contains("2 UNCOMMITTED   348 MB"), "{line}");
     }
 }
