@@ -60,10 +60,10 @@ impl Lab {
         let scope = Scope {
             worktrees: true,
             rust: true,
-            javascript_and_caches: true,
+            other_builds: true,
             pull_requests: false,
         };
-        let report = scan(&config, scope).unwrap();
+        let report = scan(&config, scope, &|_, _| {}).unwrap();
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         report.items
     }
@@ -372,4 +372,239 @@ fn everything_not_suggested_should_say_why() {
         Some("NO LOCKFILE")
     );
     assert_eq!(caution(Kind::Rust, "app"), None);
+}
+
+#[test]
+fn worktree_size_should_count_its_builds_once() {
+    let lab = Lab::new();
+    let path = lab.worktree("one");
+    let target = cargo_target(&path);
+    fs::write(target.join("debug/big"), vec![7u8; 5_000_000]).unwrap();
+    let build = lab.find(Kind::Rust, &target).unwrap().listed_bytes;
+    let whole = lab.find(Kind::Worktree, &path).unwrap().listed_bytes;
+    assert!(
+        whole > build && whole < build + 1_000_000,
+        "{whole} vs {build}"
+    );
+}
+
+#[test]
+fn hard_links_between_a_build_and_its_worktree_should_count_as_freed() {
+    let lab = Lab::new();
+    let path = lab.worktree("one");
+    let target = cargo_target(&path);
+    fs::write(target.join("big"), vec![7u8; 5_000_000]).unwrap();
+    fs::hard_link(target.join("big"), path.join("copy")).unwrap();
+    assert!(lab.find(Kind::Rust, &target).unwrap().freed_bytes < 1_000_000);
+    assert!(lab.find(Kind::Worktree, &path).unwrap().freed_bytes >= 5_000_000);
+}
+
+/// A worktree whose repository ignores the usual output folders.
+fn lab_with_output() -> (Lab, PathBuf) {
+    let lab = Lab::new();
+    write(
+        &lab.repo.join(".gitignore"),
+        "dist/\nbuild/\n.build/\nnotes/\n.env\n.worktrees/\n",
+    );
+    commit(&lab.repo, "ignore output");
+    let path = lab.worktree("one");
+    (lab, path)
+}
+
+fn big(path: &Path) {
+    write(path, &"x".repeat(2_000_000));
+}
+
+#[test]
+fn output_should_be_listed_with_a_warning_but_not_ticked() {
+    let (lab, _) = lab_with_output();
+    write(
+        &lab.repo.join("package.json"),
+        r#"{"scripts":{"build":"vite build"}}"#,
+    );
+    big(&lab.repo.join("dist/app.js"));
+    let item = lab.find(Kind::Output, &lab.repo.join("dist")).unwrap();
+    assert_eq!(
+        (item.ticked, item.caution.as_deref()),
+        (false, Some("CHECK FIRST"))
+    );
+    assert_eq!(item.notes, ["rebuilt by: vite build"]);
+    remove(&item).unwrap();
+    assert!(!lab.repo.join("dist").exists() && lab.repo.join("package.json").exists());
+}
+
+#[test]
+fn output_with_tracked_files_should_not_be_offered() {
+    let (lab, _) = lab_with_output();
+    big(&lab.repo.join("build/source.rs"));
+    git(&lab.repo, &["add", "-f", "build/source.rs"]);
+    assert!(lab.find(Kind::Output, &lab.repo.join("build")).is_none());
+}
+
+#[test]
+fn output_git_does_not_ignore_should_not_be_offered() {
+    let (lab, _) = lab_with_output();
+    big(&lab.repo.join("out/report"));
+    assert!(lab.find(Kind::Output, &lab.repo.join("out")).is_none());
+}
+
+#[test]
+fn output_holding_a_repository_should_not_be_offered() {
+    let (lab, path) = lab_with_output();
+    for checkout in [&lab.repo, &path] {
+        let inner = checkout.join("build/deep/other");
+        fs::create_dir_all(&inner).unwrap();
+        git(&inner, &["init", "-q"]);
+        big(&checkout.join("build/file"));
+        assert!(lab.find(Kind::Output, &checkout.join("build")).is_none());
+    }
+    let blocked = lab.find(Kind::Worktree, &path).unwrap().blocked;
+    assert!(blocked.unwrap().contains("another checkout"));
+}
+
+#[test]
+fn output_changed_after_listing_should_be_kept() {
+    let (lab, _) = lab_with_output();
+    big(&lab.repo.join("dist/app.js"));
+    let item = lab.find(Kind::Output, &lab.repo.join("dist")).unwrap();
+    write(&lab.repo.join("dist/mine.txt"), "work");
+    assert!(remove(&item).is_err());
+    assert!(lab.repo.join("dist/mine.txt").exists());
+}
+
+#[test]
+fn output_outside_a_project_should_count_as_local_files() {
+    let (lab, path) = lab_with_output();
+    write(&path.join("dist/app.js"), "built");
+    let caution = |lab: &Lab| lab.find(Kind::Worktree, &path).unwrap().caution;
+    assert_ne!(caution(&lab).as_deref(), Some("LOCAL FILES"));
+    write(&path.join("papers/build/thesis.pdf"), "mine");
+    assert_eq!(caution(&lab).as_deref(), Some("LOCAL FILES"));
+}
+
+#[test]
+fn swift_build_should_be_ticked_only_when_swift_made_it() {
+    let (lab, _) = lab_with_output();
+    let build = lab.repo.join(".build");
+    big(&build.join("app"));
+    write(&lab.repo.join("Package.swift"), "");
+    assert!(lab.find(Kind::Swift, &build).is_none());
+    write(&build.join("workspace-state.json"), "{}");
+    let item = lab.find(Kind::Swift, &build).unwrap();
+    assert!(item.ticked);
+    remove(&item).unwrap();
+    assert!(!build.exists());
+}
+
+#[test]
+fn swapping_one_uncommitted_file_for_another_should_keep_the_worktree() {
+    let (lab, path) = lab_with_output();
+    write(&path.join("a.txt"), "a");
+    let item = lab.find(Kind::Worktree, &path).unwrap();
+    fs::rename(path.join("a.txt"), path.join("b.txt")).unwrap();
+    assert!(remove(&item).is_err());
+    assert!(path.join("b.txt").exists());
+}
+
+#[test]
+fn local_file_edited_after_listing_should_keep_the_worktree() {
+    let (lab, path) = lab_with_output();
+    let item = lab.find(Kind::Worktree, &path).unwrap();
+    write(&path.join(".env"), "SECRET=1");
+    assert!(remove(&item).is_err());
+    assert!(path.join(".env").exists());
+}
+
+#[test]
+fn checkout_added_after_listing_should_keep_the_worktree() {
+    let (lab, path) = lab_with_output();
+    let item = lab.find(Kind::Worktree, &path).unwrap();
+    let inner = path.join("notes/inner");
+    fs::create_dir_all(&inner).unwrap();
+    git(&inner, &["init", "-q"]);
+    assert!(
+        remove(&item)
+            .unwrap_err()
+            .to_string()
+            .contains("another checkout")
+    );
+    assert!(inner.exists());
+}
+
+#[test]
+fn folders_should_follow_their_worktree() {
+    let lab = Lab::new();
+    let path = lab.worktree("one");
+    cargo_target(&path);
+    cargo_target(&lab.repo);
+    let order: Vec<_> = lab
+        .items()
+        .iter()
+        .map(|i| (i.kind, i.checkout == path))
+        .collect();
+    let expected = [
+        (Kind::Worktree, true),
+        (Kind::Rust, true),
+        (Kind::Rust, false),
+    ];
+    assert_eq!(order, expected);
+}
+
+const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+
+/// A Swift project beside the repository, outside git.
+fn loose_swift(lab: &Lab) -> PathBuf {
+    let project = lab.root.join("code/loose/app");
+    write(&project.join("Package.swift"), "");
+    let build = project.join(".build");
+    write(&build.join("CACHEDIR.TAG"), TAG);
+    // Swift keeps its downloaded libraries here as repositories.
+    fs::create_dir_all(build.join("checkouts/library/.git")).unwrap();
+    big(&build.join("app"));
+    build
+}
+
+#[test]
+fn builds_outside_git_should_be_removed_without_touching_source() {
+    let lab = Lab::new();
+    let swift = loose_swift(&lab);
+    let rust = lab.root.join("code/loose/tool/target");
+    write(&rust.with_file_name("Cargo.toml"), "[package]");
+    write(&rust.join("CACHEDIR.TAG"), TAG);
+    for (kind, path) in [(Kind::Swift, &swift), (Kind::Rust, &rust)] {
+        let item = lab.find(kind, path).unwrap();
+        assert!(item.ticked);
+        remove(&item).unwrap();
+        assert!(!path.exists());
+    }
+    assert!(swift.with_file_name("Package.swift").exists());
+    assert!(rust.with_file_name("Cargo.toml").exists());
+}
+
+#[test]
+fn build_outside_git_should_need_the_tools_signature() {
+    let lab = Lab::new();
+    let build = loose_swift(&lab);
+    let item = lab.find(Kind::Swift, &build).unwrap();
+    write(&build.join("CACHEDIR.TAG"), "something else");
+    assert!(lab.find(Kind::Swift, &build).is_none());
+    assert!(remove(&item).is_err());
+    assert!(build.exists());
+}
+
+#[test]
+fn build_outside_git_should_need_its_project_file() {
+    let lab = Lab::new();
+    let build = loose_swift(&lab);
+    fs::remove_file(build.with_file_name("Package.swift")).unwrap();
+    assert!(lab.find(Kind::Swift, &build).is_none());
+}
+
+#[test]
+fn signed_build_inside_a_repository_should_still_follow_git() {
+    let lab = Lab::new();
+    let target = cargo_target(&lab.repo);
+    write(&target.join("CACHEDIR.TAG"), TAG);
+    write(&lab.repo.join(".gitignore"), "");
+    assert!(lab.find(Kind::Rust, &target).is_none());
 }

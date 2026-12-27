@@ -20,6 +20,28 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
+/// The worktree among `shown` that holds this item.
+fn parent<'a>(item: &Item, shown: &[&'a Item]) -> Option<&'a Item> {
+    let holds = |w: &&&Item| w.kind == Kind::Worktree && w.checkout == item.checkout;
+    if item.kind == Kind::Worktree {
+        return None;
+    }
+    shown.iter().find(holds).copied()
+}
+
+/// The name, shortened under its worktree's row because that row already says the rest.
+fn label(item: &Item, shown: &[&Item]) -> String {
+    let Some(worktree) = parent(item, shown) else {
+        return item.name.clone();
+    };
+    let rest = item.name.strip_prefix(&worktree.name).unwrap_or(&item.name);
+    let rest = rest.trim_start_matches(['/', ' ']);
+    if item.kind == Kind::NodeModules {
+        return format!("└ node_modules {rest}").trim_end().to_owned();
+    }
+    format!("└ {rest}")
+}
+
 /// Column widths shared by the rows of one list.
 #[derive(Clone, Copy)]
 struct Widths {
@@ -34,18 +56,26 @@ impl Widths {
         };
         Self {
             caution: widest(&mut items.iter().filter_map(|i| i.caution.as_deref())),
-            name: widest(&mut items.iter().map(|i| i.name.as_str())).min(52),
+            name: items
+                .iter()
+                .map(|i| console::measure_text_width(&label(i, items)))
+                .max()
+                .unwrap_or(0)
+                .min(52),
         }
     }
 }
 
 /// One line per item. The warning and the size come first, so a narrow window cannot cut them off.
-fn row(item: &Item, widths: Widths) -> String {
+fn row(item: &Item, shown: &[&Item], widths: Widths) -> String {
     let freed = match item.kind {
         Kind::StaleRecords => String::new(),
         _ => size(item.freed_bytes),
     };
-    let text = format!("{freed:>7}  {}", details(item, widths.name));
+    let text = format!(
+        "{freed:>7}  {}",
+        details(item, &label(item, shown), widths.name)
+    );
     if widths.caution == 0 {
         return text;
     }
@@ -53,9 +83,9 @@ fn row(item: &Item, widths: Widths) -> String {
     format!("{caution:<width$}  {text}", width = widths.caution)
 }
 
-fn details(item: &Item, name_width: usize) -> String {
+fn details(item: &Item, label: &str, name_width: usize) -> String {
     let name =
-        console::pad_str(&item.name, name_width, console::Alignment::Left, Some("…")).into_owned();
+        console::pad_str(label, name_width, console::Alignment::Left, Some("…")).into_owned();
     if item.kind == Kind::StaleRecords {
         return name;
     }
@@ -90,10 +120,11 @@ pub fn print_list(report: &Report) {
     let all: Vec<&Item> = report.items.iter().collect();
     let widths = Widths::of(&all);
     let mut kind = None;
-    for item in all {
-        if kind != Some(item.kind) {
-            kind = Some(item.kind);
-            println!("\n{}", style(item.kind.title()).bold());
+    for item in &all {
+        let section = parent(item, &all).map_or(item.kind, |w| w.kind);
+        if kind != Some(section) {
+            kind = Some(section);
+            println!("\n{}", style(section.title()).bold());
         }
         let mark = match (&item.blocked, item.ticked) {
             (Some(_), _) => "-",
@@ -105,7 +136,7 @@ pub fn print_list(report: &Report) {
             .as_ref()
             .map(|b| format!("  KEPT: {b}"))
             .unwrap_or_default();
-        println!("  [{mark}] {}{reason}", row(item, widths));
+        println!("  [{mark}] {}{reason}", row(item, &all, widths));
     }
     let ticked: Vec<&Item> = report.items.iter().filter(|i| i.ticked).collect();
     println!(
@@ -116,6 +147,9 @@ pub fn print_list(report: &Report) {
     println!(
         "Sizes show what deleting really frees; \"listed\" is the size the folder appears to have."
     );
+    if report.items.iter().any(|i| parent(i, &all).is_some()) {
+        println!("Deleting a worktree also deletes the folders under it (└).");
+    }
 }
 
 /// Adds up the space, without counting builds inside a chosen worktree twice.
@@ -162,7 +196,7 @@ pub fn choose(report: &Report) -> Result<Option<Vec<&Item>>> {
     widths.name = widths.name.min(columns / 2);
     let rows: Vec<(String, bool)> = open
         .iter()
-        .map(|i| (tick_row(i, widths, columns), i.ticked))
+        .map(|i| (tick_row(i, &open, widths, columns), i.ticked))
         .collect();
     let picked = MultiSelect::with_theme(&ColorfulTheme::default())
         .with_prompt("Space ticks, A ticks all, Enter continues, Esc cancels")
@@ -173,17 +207,10 @@ pub fn choose(report: &Report) -> Result<Option<Vec<&Item>>> {
     Ok(picked.map(|p| without_covered(&p.into_iter().map(|i| open[i]).collect::<Vec<_>>())))
 }
 
-fn tick_row(item: &Item, widths: Widths, columns: usize) -> String {
-    let kind = match item.kind {
-        Kind::Worktree => "worktree",
-        Kind::Leftover => "leftover",
-        Kind::StaleRecords => "records",
-        Kind::Rust => "rust",
-        Kind::NodeModules => "modules",
-        Kind::Cache => "cache",
-    };
+fn tick_row(item: &Item, shown: &[&Item], widths: Widths, columns: usize) -> String {
+    let kind = item.kind.word();
     // A wrapped row would break redrawing the list.
-    let line = format!("{kind:<8}  {}", row(item, widths));
+    let line = format!("{kind:<8}  {}", row(item, shown, widths));
     truncate_str(&line, columns.saturating_sub(8), "…").into_owned()
 }
 
@@ -193,7 +220,7 @@ pub fn confirm(items: Vec<&Item>) -> Result<Vec<&Item>> {
     let print = |group: &[&Item]| {
         for item in group {
             let kind = style(item.kind.title()).dim();
-            eprintln!("  {}  {kind}", row(item, widths));
+            eprintln!("  {}  {kind}", row(item, &items, widths));
         }
     };
     let (suggested, added): (Vec<&Item>, Vec<&Item>) = items.iter().partition(|i| i.ticked);
@@ -271,7 +298,21 @@ mod tests {
         );
         item.caution = Some("2 UNCOMMITTED".into());
         item.freed_bytes = 348_000_000;
-        let line = tick_row(&item, Widths::of(&[&item]), 50);
+        let line = tick_row(&item, &[&item], Widths::of(&[&item]), 50);
         assert!(line.contains("2 UNCOMMITTED   348 MB"), "{line}");
+    }
+
+    #[test]
+    fn folder_should_be_shortened_only_under_its_own_worktree() {
+        let item = |kind, name: &str, checkout: &str| {
+            Item::new(kind, name.into(), Vec::new(), PathBuf::from(checkout))
+        };
+        let worktree = item(Kind::Worktree, "app/one", "/one");
+        let inside = item(Kind::Rust, "app/one/core/target", "/one");
+        let elsewhere = item(Kind::Rust, "app/target", "/app");
+        let shown = [&worktree, &inside, &elsewhere];
+        assert_eq!(label(&inside, &shown), "└ core/target");
+        assert_eq!(label(&elsewhere, &shown), "app/target");
+        assert_eq!(label(&inside, &[&inside]), "app/one/core/target");
     }
 }

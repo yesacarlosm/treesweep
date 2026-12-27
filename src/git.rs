@@ -112,8 +112,8 @@ pub fn git_dir(dir: &Path) -> Result<PathBuf> {
     )?))
 }
 
-/// Number of changed or new files.
-pub fn changes(dir: &Path) -> Result<usize> {
+/// Changed or new files, relative to `dir`.
+pub fn changes(dir: &Path) -> Result<Vec<PathBuf>> {
     let out = run(
         dir,
         &[
@@ -124,7 +124,11 @@ pub fn changes(dir: &Path) -> Result<usize> {
             "--no-renames",
         ],
     )?;
-    Ok(split_nul(&out).count())
+    // Each entry is two status letters, a space and the path.
+    Ok(split_nul(&out)
+        .filter_map(|e| e.get(3..))
+        .map(to_path)
+        .collect())
 }
 
 /// Commits reachable from HEAD that no branch, tag or remote also holds.

@@ -1,13 +1,16 @@
 //! Deletes one item, after checking again that it is still safe.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::disk::measure;
 use crate::git;
 use crate::procs::Procs;
 use crate::scan::{
-    Item, Kind, artifact_block, artifact_kind, in_use, linked_git_dir, worktree_block,
+    Item, Kind, artifact_block, artifact_kind, checkout_inside, ignored_folders, in_use,
+    linked_git_dir, loose_build, nested_checkout, unsaved, worktree_block,
 };
 
 pub fn remove(item: &Item) -> Result<()> {
@@ -17,7 +20,9 @@ pub fn remove(item: &Item) -> Result<()> {
         Kind::Worktree => remove_worktree(item, &procs),
         Kind::Leftover => remove_leftover(&item.checkout, &procs),
         Kind::StaleRecords => git::run(&item.checkout, &["worktree", "prune"]).map(drop),
-        Kind::Rust | Kind::NodeModules | Kind::Cache => remove_artifact(item, &procs),
+        Kind::Rust | Kind::Swift | Kind::NodeModules | Kind::Cache | Kind::Output => {
+            remove_artifact(item, &procs)
+        }
     }
 }
 
@@ -37,7 +42,10 @@ fn remove_worktree(item: &Item, procs: &Procs) -> Result<()> {
     if let Some(reason) = worktree_block(root, record, procs)? {
         bail!("{reason}");
     }
-    if git::changes(root)? != item.changes || git::head(root)? != item.head {
+    if let Some(reason) = nested_checkout(root, ignored_folders(root)?) {
+        bail!("{reason}");
+    }
+    if unsaved(root, &main)? != item.unsaved || git::head(root)? != item.head {
         bail!("it changed since the list was made; run treesweep again");
     }
     let mut args = vec!["worktree".into(), "remove".into()];
@@ -63,12 +71,24 @@ fn remove_artifact(item: &Item, procs: &Procs) -> Result<()> {
     if let Some(reason) = artifact_block(item, procs) {
         bail!("{reason}");
     }
-    let safe = git::disposable(&item.checkout, &item.paths)?;
+    let loose = |p: &PathBuf| loose_build(p) == Some(item.kind);
+    let safe = if item.paths.iter().all(loose) {
+        item.paths.iter().cloned().collect()
+    } else {
+        git::disposable(&item.checkout, &item.paths)?
+    };
     for path in &item.paths {
         let is_folder = path.symlink_metadata().is_ok_and(|m| m.is_dir());
         if !is_folder
             || !safe.contains(path)
             || artifact_kind(path, &item.checkout) != Some(item.kind)
+        {
+            bail!("{} changed since the list was made", path.display());
+        }
+        // These may hold someone's own files, so any newer content or checkout stops it.
+        if item.kind == Kind::Output
+            && (checkout_inside(path).is_some()
+                || measure(&item.paths, &HashSet::new()).usage().newest != item.last_active)
         {
             bail!("{} changed since the list was made", path.display());
         }

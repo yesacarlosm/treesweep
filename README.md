@@ -68,20 +68,24 @@ Every worktree of a repository in those folders is found, wherever it is stored 
 | What | Ticked when |
 |---|---|
 | Worktrees | 2 days without activity, no uncommitted or local-only files, and the pull request is merged |
-| Rust `target` | 2 days without a build |
+| Rust `target` and Swift `.build`, also in projects outside git | 2 days without a build |
 | `.next`, `.turbo`, `.vite`, `.parcel-cache`, `.svelte-kit` and Python caches | 2 days without a change |
 | `node_modules` | 14 days without activity, and the project has a lockfile |
+| `dist`, `build`, `out`, `coverage` and `.sst` | Never. They start with `CHECK FIRST`, because people also use some of these names for their own files, and `.sst` may hold deployment records |
 
-You can tick anything else yourself. Those rows start with the reason they are not suggested, such as `2 UNCOMMITTED`, `NOT MERGED` or `RECENT`, and the final confirmation lists them separately. The A key ticks everything, including those. Activity in a worktree means a commit, a file edit or a build.
+You can tick anything else yourself. Those rows start with the reason they are not suggested, such as `2 UNCOMMITTED`, `LOCAL FILES`, `NOT MERGED` or `RECENT`, and the final confirmation lists them separately. The A key ticks everything, including those. Activity in a worktree means a commit, a file edit or a build.
+
+Folders inside a worktree are listed under it, marked `└`. Deleting the worktree deletes them too.
 
 ## What it never deletes
 
 - Main checkouts and branches.
 - Worktrees that are open in a running program, locked, in the middle of a rebase or merge, or holding another checkout.
 - Worktrees with commits that no branch, tag or remote has.
-- Generated folders that git does not ignore, that hold a tracked file, or that a build or dev server is using.
+- Anything outside git, except leftover worktrees and Rust or Swift builds that carry the build tool's own signature.
+- In repositories, generated folders that git does not ignore, that hold a tracked file, or that a build or dev server is using.
 
-Uncommitted files need a second, typed confirmation. Every check runs again just before deleting, and deleting always needs a terminal.
+Uncommitted files need a second, typed confirmation. Every check runs again just before deleting, and a worktree or output folder that changed while the list was open is kept. Deleting always needs a terminal.
 
 ## Limits
 

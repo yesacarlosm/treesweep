@@ -12,6 +12,8 @@ mod ui;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -75,19 +77,52 @@ enum ConfigAction {
     Remove { folder: String },
 }
 
+/// Set once files start being deleted, so cancelling never claims that nothing was.
+static DELETING: AtomicBool = AtomicBool::new(false);
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
 fn main() -> ExitCode {
-    // The tick list hides the cursor, so Ctrl+C has to bring it back.
-    let _ = ctrlc::set_handler(|| {
-        let _ = console::Term::stderr().show_cursor();
-        std::process::exit(130);
-    });
+    let _ = ctrlc::set_handler(|| cancel());
+    // More threads than this only wait for each other inside the file system.
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(6));
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build_global();
     match run(Cli::parse()) {
         Ok(code) => code,
+        Err(e) if was_interrupted(&e) => cancel(),
         Err(e) => {
             eprintln!("treesweep: {e:#}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Ctrl+C at a prompt arrives both as a signal and as a read error.
+fn was_interrupted(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<dialoguer::Error>(),
+        Some(dialoguer::Error::IO(e)) if e.kind() == std::io::ErrorKind::Interrupted
+    )
+}
+
+fn cancel() -> ! {
+    if CANCELLED.swap(true, Ordering::SeqCst) {
+        // Another thread is already printing the message and exiting.
+        loop {
+            std::thread::park();
+        }
+    }
+    // The tick list hides the cursor, so it has to come back.
+    let _ = console::Term::stderr().show_cursor();
+    if DELETING.load(Ordering::SeqCst) {
+        eprintln!(
+            "\nStopped. The items marked deleted are gone, and the next one may be partly deleted."
+        );
+    } else {
+        eprintln!("\nCancelled. Nothing deleted.");
+    }
+    std::process::exit(130)
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
@@ -115,7 +150,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let everything = Scope {
         worktrees: true,
         rust: true,
-        javascript_and_caches: true,
+        other_builds: true,
         pull_requests: !cli.options.offline,
     };
     match cli.command {
@@ -131,7 +166,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Some(Command::Rust) => {
             let only_rust = Scope {
                 worktrees: false,
-                javascript_and_caches: false,
+                other_builds: false,
                 pull_requests: false,
                 ..everything
             };
@@ -156,10 +191,25 @@ fn need_terminal() -> Result<()> {
 }
 
 fn look(config: &Config, scope: Scope) -> Result<scan::Report> {
-    if std::io::stderr().is_terminal() {
-        eprintln!("Looking for worktrees and builds...");
+    let term = console::Term::stderr();
+    let shown = Mutex::new(0);
+    let progress = |done: usize, total: usize| {
+        // Checks finish on several threads, so an older count may arrive late.
+        let Ok(mut last) = shown.lock() else { return };
+        if term.is_term() && done >= *last {
+            *last = done;
+            let _ = term.clear_line();
+            let _ = term.write_str(&format!("Checked {done} of {total} checkouts..."));
+        }
+    };
+    if term.is_term() {
+        let _ = term.write_str("Looking for repositories...");
     }
-    let report = scan(config, scope)?;
+    let report = scan(config, scope, &progress);
+    if term.is_term() {
+        let _ = term.clear_line();
+    }
+    let report = report?;
     for warning in &report.warnings {
         eprintln!("warning: {warning}");
     }
@@ -184,7 +234,7 @@ fn remove_named(config: &Config, scope: Scope, name: &str) -> Result<ExitCode> {
         config,
         Scope {
             rust: false,
-            javascript_and_caches: false,
+            other_builds: false,
             ..scope
         },
     )?;
@@ -222,6 +272,7 @@ fn delete(items: Vec<&Item>) -> Result<ExitCode> {
     let home = config::home().context("HOME is not set")?;
     let before = disk::free_space(&home);
     let mut failed = false;
+    DELETING.store(true, Ordering::SeqCst);
     for item in items {
         match remove::remove(item) {
             Ok(()) => eprintln!("deleted  {}", item.name),
