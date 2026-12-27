@@ -1,0 +1,81 @@
+//! Deletes one item, after checking again that it is still safe.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+
+use crate::git;
+use crate::procs::Procs;
+use crate::scan::{
+    Item, Kind, artifact_block, artifact_kind, in_use, linked_git_dir, worktree_block,
+};
+
+pub fn remove(item: &Item) -> Result<()> {
+    // Time passes between listing and confirming, so nothing from the list is trusted.
+    let procs = Procs::snapshot()?;
+    match item.kind {
+        Kind::Worktree => remove_worktree(item, &procs),
+        Kind::Leftover => remove_leftover(&item.checkout, &procs),
+        Kind::StaleRecords => git::run(&item.checkout, &["worktree", "prune"]).map(drop),
+        Kind::Rust | Kind::NodeModules | Kind::Cache => remove_artifact(item, &procs),
+    }
+}
+
+fn remove_worktree(item: &Item, procs: &Procs) -> Result<()> {
+    let root = &item.checkout;
+    let records = git::worktrees(root)?;
+    let main = records
+        .first()
+        .context("git lists no worktrees")?
+        .path
+        .clone();
+    let record = records
+        .iter()
+        .skip(1)
+        .find(|w| w.path.canonicalize().is_ok_and(|p| p == *root))
+        .context("git no longer lists this worktree")?;
+    if let Some(reason) = worktree_block(root, record, procs)? {
+        bail!("{reason}");
+    }
+    if git::changes(root)? != item.changes || git::head(root)? != item.head {
+        bail!("it changed since the list was made; run treesweep again");
+    }
+    let mut args = vec!["worktree".into(), "remove".into()];
+    if item.changes > 0 {
+        args.push("--force".into());
+    }
+    args.push(record.path.clone().into_os_string());
+    git::run(&main, &args).map(drop)
+}
+
+fn remove_leftover(root: &Path, procs: &Procs) -> Result<()> {
+    if let Some(reason) = in_use(root, procs) {
+        bail!("{reason}");
+    }
+    match linked_git_dir(root) {
+        Some(target) if !target.exists() => {}
+        _ => bail!("its repository is back; run treesweep again"),
+    }
+    std::fs::remove_dir_all(root).context("cannot delete it completely")
+}
+
+fn remove_artifact(item: &Item, procs: &Procs) -> Result<()> {
+    if let Some(reason) = artifact_block(item, procs) {
+        bail!("{reason}");
+    }
+    let safe = git::disposable(&item.checkout, &item.paths)?;
+    for path in &item.paths {
+        let is_folder = path.symlink_metadata().is_ok_and(|m| m.is_dir());
+        if !is_folder
+            || !safe.contains(path)
+            || artifact_kind(path, &item.checkout) != Some(item.kind)
+        {
+            bail!("{} changed since the list was made", path.display());
+        }
+    }
+    for path in &item.paths {
+        std::fs::remove_dir_all(path)
+            .with_context(|| format!("cannot delete all of {}", path.display()))?;
+    }
+    Ok(())
+}

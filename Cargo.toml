@@ -1,0 +1,32 @@
+[package]
+name = "treesweep"
+version = "0.1.0"
+edition = "2024"
+description = "List and delete old git worktrees, Rust builds, node_modules and build caches"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+console = "0.16"
+ctrlc = "3"
+dialoguer = { version = "0.12", default-features = false }
+libc = "0.2"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+strip = true
+lto = "thin"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

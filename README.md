@@ -1,0 +1,76 @@
+# treesweep
+
+Finds old git worktrees and generated folders, shows what deleting them would really free, and deletes the ones you tick.
+
+Coding agents often create a worktree per task. Each one can hold gigabytes of builds, and they are easy to forget.
+
+## Install
+
+You need Rust to build it, plus `git` 2.36 or later. macOS and Linux only.
+
+```bash
+cargo install --path .
+```
+
+The installed program does not need this folder's `target`, so you can delete that afterwards with `cargo clean`.
+
+To see pull request status, install the GitHub CLI (`gh`) and sign in.
+
+## Set up
+
+```bash
+treesweep setup
+```
+
+It asks which folders hold your repositories. You can change them later:
+
+```bash
+treesweep config add ~/code
+treesweep config remove ~/code
+treesweep config show
+```
+
+Every worktree of a repository in those folders is found, wherever it is stored and whichever tool made it. The shared worktree folders of Codex, OpenCode and Cursor are also checked by default, mainly to find leftovers. If your tool keeps worktrees somewhere else, add that folder too. Settings are saved in `~/.config/treesweep/config.toml`.
+
+## Use
+
+| Command | What it does |
+|---|---|
+| `treesweep` | Lists everything, lets you tick what to delete, then asks you to confirm |
+| `treesweep list` | Only lists; add `--json` for scripts |
+| `treesweep rust` | Only Rust build folders |
+| `treesweep rm NAME` | Deletes one worktree, by folder or branch name |
+
+| Option | What it does |
+|---|---|
+| `--days N` | Age limit for worktrees, Rust builds and caches |
+| `--node-days N` | Age limit for `node_modules` |
+| `--offline` | Does not ask GitHub about pull requests |
+
+## What it suggests
+
+| What | Ticked when |
+|---|---|
+| Worktrees | 2 days without activity, no uncommitted or local-only files, and the pull request is merged |
+| Rust `target` | 2 days without a build |
+| `.next`, `.turbo`, `.vite`, `.parcel-cache`, `.svelte-kit` and Python caches | 2 days without a change |
+| `node_modules` | 14 days without activity, and the project has a lockfile |
+
+You can tick anything else yourself. Those rows start with the reason they are not suggested, such as `2 UNCOMMITTED`, `NOT MERGED` or `RECENT`, and the final confirmation lists them separately. The A key ticks everything, including those. Activity in a worktree means a commit, a file edit or a build.
+
+## What it never deletes
+
+- Main checkouts and branches.
+- Worktrees that are open in a running program, locked, in the middle of a rebase or merge, or holding another checkout.
+- Worktrees with commits that no branch, tag or remote has.
+- Generated folders that git does not ignore, that hold a tracked file, or that a build or dev server is using.
+
+Uncommitted files need a second, typed confirmation. Every check runs again just before deleting, and deleting always needs a terminal.
+
+## Limits
+
+- Deleted files do not go to the Trash.
+- A second full `git clone` counts as its own repository, so it is never offered.
+- Files git ignores, such as `.env`, are listed as "only here" when they differ from the main checkout. They are deleted with the worktree.
+- Sizes are estimates. Copies shared between two items you delete together free more than shown.
+- Caches and `node_modules` under 1 MB are not listed.
