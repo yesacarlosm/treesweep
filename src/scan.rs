@@ -340,6 +340,15 @@ pub fn scan(
             .filter(|i| scope.includes(i.kind)),
     );
     arrange(&mut items);
+    for item in &mut items {
+        let texts = item.notes.iter_mut().chain(&mut item.blocked);
+        for text in texts.chain([&mut item.name]) {
+            *text = printable(text);
+        }
+    }
+    for warning in &mut warnings {
+        *warning = printable(warning);
+    }
     Ok(Report { items, warnings })
 }
 
@@ -992,6 +1001,23 @@ fn file_name(path: &Path) -> String {
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     )
+}
+
+/// Replaces characters that could change how the terminal shows a row.
+///
+/// Names and build commands come from the repositories themselves, so a hostile one could
+/// otherwise hide a warning or make one item look like another.
+pub fn printable(text: &str) -> String {
+    let reorders = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.chars()
+        .map(|c| {
+            if c.is_control() || reorders(c) {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 pub fn plural(count: usize, noun: &str) -> String {

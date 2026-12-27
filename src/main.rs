@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 
 use config::Config;
-use scan::{Item, Kind, Scope, scan};
+use scan::{Item, Kind, Scope, printable, scan};
 
 /// List and delete old git worktrees, Rust builds, node_modules and build caches.
 ///
@@ -92,7 +92,7 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) if was_interrupted(&e) => cancel(),
         Err(e) => {
-            eprintln!("treesweep: {e:#}");
+            eprintln!("treesweep: {}", printable(&format!("{e:#}")));
             ExitCode::FAILURE
         }
     }
@@ -278,7 +278,7 @@ fn delete(items: Vec<&Item>) -> Result<ExitCode> {
             Ok(()) => eprintln!("deleted  {}", item.name),
             Err(e) => {
                 failed = true;
-                eprintln!("KEPT     {}: {e:#}", item.name);
+                eprintln!("KEPT     {}: {}", item.name, printable(&format!("{e:#}")));
             }
         }
     }

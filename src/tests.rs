@@ -608,3 +608,36 @@ fn signed_build_inside_a_repository_should_still_follow_git() {
     write(&lab.repo.join(".gitignore"), "");
     assert!(lab.find(Kind::Rust, &target).is_none());
 }
+
+#[test]
+fn text_from_a_repository_should_not_reach_the_terminal_as_codes() {
+    let (lab, path) = lab_with_output();
+    write(
+        &lab.repo.join("package.json"),
+        r#"{"scripts":{"build":"x\u001b[2K\u001b[1A\u202e"}}"#,
+    );
+    big(&lab.repo.join("dist/app.js"));
+    let odd = lab.repo.join(".worktrees/bad\u{1b}[2Kname\nnext");
+    git(
+        &lab.repo,
+        &["worktree", "add", "-q", "-b", "odd", odd.to_str().unwrap()],
+    );
+    write(&path.join(".env"), "A=1");
+    let items = lab.items();
+    assert_eq!(items.iter().filter(|i| i.kind == Kind::Worktree).count(), 2);
+    for item in &items {
+        let text = format!(
+            "{}{}{}",
+            item.name,
+            item.notes.join(""),
+            item.blocked.as_deref().unwrap_or_default()
+        );
+        assert!(
+            !text.contains(|c: char| c.is_control() || c == '\u{202e}'),
+            "{text:?}"
+        );
+    }
+    // Only what is shown changes: the real folder is still the one deleted.
+    remove(&lab.find(Kind::Worktree, &odd).unwrap()).unwrap();
+    assert!(!odd.exists() && path.exists());
+}

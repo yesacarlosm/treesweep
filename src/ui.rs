@@ -7,7 +7,7 @@ use anyhow::Result;
 use console::{Term, style, truncate_str};
 use dialoguer::{Input, MultiSelect, theme::ColorfulTheme};
 
-use crate::scan::{Item, Kind, Report, plural};
+use crate::scan::{Item, Kind, Report, plural, printable};
 
 pub fn size(bytes: u64) -> String {
     #[allow(clippy::cast_precision_loss, reason = "only shown to one decimal")]
@@ -262,7 +262,7 @@ pub fn confirm(items: Vec<&Item>) -> Result<Vec<&Item>> {
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy();
-            if ask(&format!("Type {word} to delete it anyway"))? != word {
+            if ask(&format!("Type {} to delete it anyway", printable(&word)))? != word {
                 eprintln!("Kept {}", item.name);
                 continue;
             }
