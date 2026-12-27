@@ -91,7 +91,16 @@ All your projects use these, so they are never suggested. Treesweep runs each to
 | npx | `npm cache npx rm` | Packages that are not running or just installed |
 | Bun | `bun pm cache rm` | All downloads |
 
-uv and Bun are kept while they are running, and npm and pnpm while they are installing. A size of `?` means that the tool cannot say in advance how much it frees. Packages are downloaded again when a project needs them.
+A cache that is in use is kept, with the reason:
+
+- uv: a program that uv started is using this same cache.
+- pnpm: a running program, such as an older Node, would lose its files because no project needs that version any more.
+- Bun: a package started with `bunx` may still be running, because cleaning deletes those too.
+- npm, pnpm and Bun: something is being installed.
+
+A program that hides both its folder and its package name cannot be recognized.
+
+ A size of `?` means that the tool cannot say in advance how much it frees. Packages are downloaded again when a project needs them.
 
 ## Updates
 

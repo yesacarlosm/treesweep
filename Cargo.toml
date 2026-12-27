@@ -1,6 +1,6 @@
 [package]
 name = "treesweep"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 description = "List and delete old git worktrees, Rust builds, node_modules, Python environments and build caches"
 readme = "README.md"

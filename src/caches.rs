@@ -11,8 +11,9 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::home;
 use crate::disk::measure;
-use crate::procs::{Procs, running_files};
-use crate::scan::{Item, Kind, Report, printable};
+use crate::pnpm;
+use crate::procs::{Procs, is_open, running_files};
+use crate::scan::{Item, Kind, Report, printable, subfolders};
 
 struct Cache {
     name: &'static str,
@@ -109,7 +110,7 @@ fn item(cache: &Cache, procs: &Procs) -> Option<Item> {
         item.notes.push(format!("{skipped} in use, kept"));
     }
     item.blocked = cache.busy(&item.checkout, procs);
-    for text in &mut item.notes {
+    for text in item.notes.iter_mut().chain(&mut item.blocked) {
         *text = printable(text);
     }
     Some(item)
@@ -164,15 +165,21 @@ impl Cache {
         if self.name == "npm" && packages(&npx).iter().any(|p| just_changed(p)) {
             return Some("npx installed something just now; try again in 10 minutes".into());
         }
-        let running = match self.clean[0] {
-            // uv waits for every program it started, and Bun also deletes what `bunx` is running.
-            "uv" => procs.running(&["uv", "uvx"]),
-            "bun" => procs.running(&["bun", "bunx"]),
+        let reason = match self.clean[0] {
+            "uv" => uv_busy(folder, procs),
+            "bun" => bun_busy(folder, procs),
             // Servers started with these can stay open: they do not read the cache.
-            "pnpm" => procs.installing(&["pnpm", "pnpm.cjs", "pnpm.mjs"]),
-            _ => procs.installing(&["npm", "npm-cli.js"]),
+            "pnpm" if procs.installing(&["pnpm", "pnpm.cjs", "pnpm.mjs"]) => {
+                Ok(Some("pnpm is installing; try again when it ends".into()))
+            }
+            "pnpm" => pnpm::would_break(folder, procs),
+            _ if procs.installing(&["npm", "npm-cli.js"]) => {
+                Ok(Some("npm is installing; try again when it ends".into()))
+            }
+            _ => Ok(None),
         };
-        running.then(|| format!("{} is running; close it first", self.clean[0]))
+        // Not knowing what is in use has to protect the cache too.
+        reason.unwrap_or_else(|e| Some(format!("cannot tell whether it is in use: {e:#}")))
     }
 }
 
@@ -183,6 +190,8 @@ fn tool(words: &[&str]) -> Result<Command> {
     command
         .args(args)
         .current_dir(home().context("HOME is not set")?)
+        // If a program starts using the cache right now, uv gives up instead of waiting minutes.
+        .env("UV_LOCK_TIMEOUT", "10")
         .stdin(Stdio::null());
     Ok(command)
 }
@@ -209,6 +218,71 @@ fn just_changed(package: &Path) -> bool {
         .any(|t| t.elapsed().map_or(true, |age| age < INSTALLING))
 }
 
+/// The packages that `npx` or `bunx` was asked for when it made this folder.
+fn package_names(folder: &Path) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    struct Package {
+        #[serde(default)]
+        dependencies: std::collections::HashMap<String, serde_json::Value>,
+    }
+    std::fs::read(folder.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_slice::<Package>(&text).ok())
+        .map(|p| p.dependencies.into_keys().collect())
+        .unwrap_or_default()
+}
+
+/// Why uv's cache must stay. uv keeps a lock file open in the cache that each program uses.
+fn uv_busy(folder: &Path, procs: &Procs) -> Result<Option<String>> {
+    let lock = folder.join(".lock");
+    let locked = if lock.exists() {
+        is_open(&lock)?
+    } else {
+        // Older versions have no lock, so any running uv could be using it.
+        procs.running(&["uv", "uvx"])
+    };
+    let used = locked
+        || procs.mentions(folder)
+        || procs.inside(folder).is_some()
+        || running_files()?.iter().any(|(_, f)| f.starts_with(folder));
+    Ok(used.then(|| "a program that uv started is using it; close it first".into()))
+}
+
+/// Why Bun's cache must stay. Cleaning it also deletes the packages that `bunx` runs.
+fn bun_busy(folder: &Path, procs: &Procs) -> Result<Option<String>> {
+    if procs.installing(&["bun"]) || procs.running(&["bunx"]) {
+        return Ok(Some("bun is installing; try again when it ends".into()));
+    }
+    let programs = running_files()?;
+    let mut packages = Vec::new();
+    for (path, name) in subfolders(folder) {
+        if name.starts_with(".bunx-") {
+            // Packages with a scope are one level deeper.
+            for (inner, name) in subfolders(&path) {
+                if name.starts_with('@') {
+                    packages.extend(subfolders(&inner));
+                } else {
+                    packages.push((inner, name));
+                }
+            }
+        }
+    }
+    for (path, name) in packages {
+        if just_changed(&path)
+            || procs.mentions(&path)
+            || procs.inside(&path).is_some()
+            || package_names(&path).iter().any(|n| procs.names_package(n))
+            || programs.iter().any(|(_, f)| f.starts_with(&path))
+        {
+            return Ok(Some(format!(
+                "{name} may be running from it with bunx; close it first"
+            )));
+        }
+    }
+    let used = programs.iter().any(|(_, f)| f.starts_with(folder)) || procs.mentions(folder);
+    Ok(used.then(|| "a running program is using it; close it first".into()))
+}
+
 /// Leaves out packages that a running program was started from.
 fn unused(packages: &[PathBuf], procs: &Procs) -> Result<Vec<PathBuf>> {
     let programs = running_files()?;
@@ -219,7 +293,8 @@ fn unused(packages: &[PathBuf], procs: &Procs) -> Result<Vec<PathBuf>> {
             && !just_changed(p)
             && !procs.mentions(&short)
             && procs.inside(p).is_none()
-            && !programs.iter().any(|f| f.starts_with(p))
+            && !package_names(p).iter().any(|n| procs.names_package(n))
+            && !programs.iter().any(|(_, f)| f.starts_with(p))
     };
     Ok(packages.iter().filter(free).cloned().collect())
 }

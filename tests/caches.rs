@@ -4,8 +4,9 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use tempfile::TempDir;
 
@@ -85,11 +86,14 @@ fn an_answer_that_is_not_a_folder_should_be_ignored() {
 /// Copies `bash`, because on some systems `sleep` only works under its own name.
 /// macOS stops such copies unless they are signed again.
 fn copy_program(to: &Path) {
-    fs::copy("/bin/bash", to).unwrap();
+    // Only the content: signing can fail on the attributes that macOS copies along.
+    let _ = fs::remove_file(to);
+    fs::write(to, fs::read("/bin/bash").unwrap()).unwrap();
+    fs::set_permissions(to, fs::Permissions::from_mode(0o755)).unwrap();
     if cfg!(target_os = "macos") {
         let mut sign = Command::new("codesign");
         let out = sign.args(["-f", "-s", "-"]).arg(to).output().unwrap();
-        assert!(out.status.success());
+        assert!(out.status.success(), "{out:?}");
     }
 }
 
@@ -132,7 +136,6 @@ fn npx_packages_in_use_should_be_left_out() {
         make_old(&npm.join("_npx").join(key));
     }
     let start = |program: &Path, shown: &str| {
-        use std::os::unix::process::CommandExt;
         Command::new(program)
             .arg0(shown)
             .args(["-c", "read -r line"])
@@ -154,4 +157,128 @@ fn npx_packages_in_use_should_be_left_out() {
     let kept = npm.join("_npx/aaaa1111");
     assert_eq!(npx["paths"], serde_json::json!([kept]));
     assert!(npx["notes"].to_string().contains("2 in use, kept"));
+}
+
+/// Starts a copied program that shows only `shown` as its command line, and waits.
+fn start(program: &Path, shown: &str) -> Child {
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    copy_program(program);
+    Command::new(program)
+        .arg0(shown)
+        .args(["-c", "read -r line"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn stop(mut program: Child) {
+    assert!(program.try_wait().unwrap().is_none(), "it stopped early");
+    program.kill().unwrap();
+    program.wait().unwrap();
+}
+
+/// Why the only listed cache is kept, if it is.
+fn blocked(lab: &Lab) -> Option<String> {
+    let items = lab.list();
+    assert_eq!(items.len(), 1, "{items:?}");
+    items[0]["blocked"].as_str().map(str::to_owned)
+}
+
+#[test]
+fn uv_cache_should_be_kept_only_when_that_same_cache_is_in_use() {
+    let lab = Lab::new();
+    let cache = lab.root.join("uv-cache");
+    write(&cache.join("file"), &"x".repeat(9_000));
+    lab.tool("uv", &format!("echo '{}'", cache.display()));
+    let other = start(&lab.root.join("elsewhere/uv"), "uv");
+    // Without a lock file there is no telling which cache it uses.
+    assert!(blocked(&lab).is_some());
+    write(&cache.join(".lock"), "");
+    assert_eq!(blocked(&lab), None);
+    let held = fs::File::open(cache.join(".lock")).unwrap();
+    assert!(blocked(&lab).is_some());
+    drop(held);
+    stop(other);
+    let tool = start(&cache.join("archive-v0/a/bin/python"), "python");
+    assert!(blocked(&lab).is_some());
+    stop(tool);
+}
+
+#[test]
+fn bun_cache_should_be_kept_only_for_programs_that_cleaning_would_break() {
+    let lab = Lab::new();
+    let cache = lab.root.join("bun-cache");
+    write(&cache.join("file"), &"x".repeat(9_000));
+    lab.tool("bun", &format!("echo '{}'", cache.display()));
+    let server = start(&lab.root.join("elsewhere/bun"), "bun");
+    assert_eq!(blocked(&lab), None);
+    stop(server);
+    for name in ["treesweep-test-tool", "@scope/treesweep-scoped-tool"] {
+        let package = cache.join(".bunx-501").join(format!("{name}@1"));
+        write(
+            &package.join("package.json"),
+            &format!(r#"{{"dependencies":{{"{name}":"1"}}}}"#),
+        );
+        assert!(blocked(&lab).is_some(), "it may still be installing");
+        make_old(&package.join("package.json"));
+        make_old(&package);
+        assert_eq!(blocked(&lab), None);
+        // Only the name is left once a program changes its title.
+        let short = name.rsplit('/').next().unwrap();
+        let tool = start(&lab.root.join("elsewhere/node"), short);
+        assert!(blocked(&lab).unwrap().contains(short));
+        stop(tool);
+    }
+}
+
+#[test]
+fn npx_package_with_a_hidden_folder_should_be_left_out() {
+    let lab = Lab::new();
+    let npm = lab.root.join("npm");
+    let package = npm.join("_npx/aaaa1111");
+    let text = r#"{"dependencies":{"treesweep-npx-tool":"^1"}}"#;
+    write(&package.join("package.json"), text);
+    write(&package.join("file"), &"x".repeat(9_000));
+    make_old(&package.join("package.json"));
+    make_old(&package);
+    lab.tool("npm", &format!("echo '{}'", npm.display()));
+    assert_eq!(blocked(&lab), None);
+    let tool = start(&lab.root.join("elsewhere/node"), "treesweep-npx-tool");
+    assert!(lab.list().is_empty());
+    stop(tool);
+}
+
+#[test]
+fn pnpm_store_should_be_kept_when_a_running_program_would_be_deleted() {
+    use std::os::unix::fs::symlink;
+    let lab = Lab::new();
+    let store = lab.root.join("store/v11");
+    lab.tool("pnpm", &format!("echo '{}'", store.display()));
+    let links = store.join("links");
+    let old = links.join("@/node/1.2.3/aa/node_modules");
+    let running = start(&old.join("node/bin/node"), "node");
+    // pnpm deletes nothing here until it knows a project.
+    assert_eq!(blocked(&lab), None);
+
+    let project = lab.root.join("project");
+    let modules = project.join("packages/one/node_modules");
+    fs::create_dir_all(&modules).unwrap();
+    fs::create_dir_all(store.join("projects")).unwrap();
+    symlink(&project, store.join("projects/one")).unwrap();
+    let reason = blocked(&lab).unwrap();
+    assert!(reason.contains("node 1.2.3 is running"), "{reason}");
+    assert!(reason.contains(&running.id().to_string()), "{reason}");
+
+    // Needed through another package, with the relative links that pnpm makes.
+    let tool = links.join("@scope/tool/2.0.0/bb/node_modules");
+    fs::create_dir_all(tool.join("@scope/tool")).unwrap();
+    symlink(
+        "../../../../../@/node/1.2.3/aa/node_modules/node",
+        tool.join("node"),
+    )
+    .unwrap();
+    assert!(blocked(&lab).is_some());
+    symlink(tool.join("@scope/tool"), modules.join("tool")).unwrap();
+    assert_eq!(blocked(&lab), None);
+    stop(running);
 }

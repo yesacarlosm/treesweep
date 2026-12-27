@@ -1,6 +1,7 @@
 //! Safety rules, checked against real throwaway repositories.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -758,11 +759,14 @@ fn python_environment_in_use_should_be_blocked() {
 /// macOS stops such copies unless they are signed again.
 fn start_copy(to: &Path, dir: &Path) -> Child {
     fs::create_dir_all(to.parent().unwrap()).unwrap();
-    fs::copy("/bin/bash", to).unwrap();
+    // Only the content: signing can fail on the attributes that macOS copies along.
+    let _ = fs::remove_file(to);
+    fs::write(to, fs::read("/bin/bash").unwrap()).unwrap();
+    fs::set_permissions(to, fs::Permissions::from_mode(0o755)).unwrap();
     if cfg!(target_os = "macos") {
         let mut sign = Command::new("codesign");
         let out = sign.args(["-f", "-s", "-"]).arg(to).output().unwrap();
-        assert!(out.status.success());
+        assert!(out.status.success(), "{out:?}");
     }
     Command::new(to)
         .args(["-c", "read -r line"])

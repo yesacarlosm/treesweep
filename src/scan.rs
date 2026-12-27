@@ -1076,7 +1076,7 @@ fn is_heavy(name: &str) -> bool {
         || JS_CACHES.contains(&name)
 }
 
-fn subfolders(dir: &Path) -> Vec<(PathBuf, String)> {
+pub fn subfolders(dir: &Path) -> Vec<(PathBuf, String)> {
     let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     entries
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))

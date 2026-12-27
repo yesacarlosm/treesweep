@@ -4,6 +4,7 @@ mod caches;
 mod config;
 mod disk;
 mod git;
+mod pnpm;
 mod procs;
 mod remove;
 mod scan;
