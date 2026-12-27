@@ -6,13 +6,29 @@ Coding agents often create a worktree per task. Each one can hold gigabytes of b
 
 ## Install
 
-You need Rust to build it, plus `git` 2.36 or later. macOS and Linux only.
+macOS and Linux only. It needs `git` 2.36 or later and `lsof`, which macOS already has.
+
+**Ready-made program.** On a Mac with Apple silicon:
 
 ```bash
-cargo install --path .
+mkdir -p ~/.local/bin && curl -fsSL https://github.com/yesacarlosm/treesweep/releases/latest/download/treesweep-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/bin treesweep
 ```
 
-The installed program does not need this folder's `target`, so you can delete that afterwards with `cargo clean`.
+If your terminal then cannot find `treesweep`, add `~/.local/bin` to your `PATH`.
+
+On other computers, change the file name in that command:
+
+| Computer | File |
+|---|---|
+| Mac with Intel | `treesweep-x86_64-apple-darwin.tar.gz` |
+| Linux, Intel or AMD | `treesweep-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux, ARM | `treesweep-aarch64-unknown-linux-gnu.tar.gz` |
+
+**With Rust installed:**
+
+```bash
+cargo install --locked --git https://github.com/yesacarlosm/treesweep
+```
 
 To see pull request status, install the GitHub CLI (`gh`) and sign in.
 
@@ -74,3 +90,7 @@ Uncommitted files need a second, typed confirmation. Every check runs again just
 - Files git ignores, such as `.env`, are listed as "only here" when they differ from the main checkout. They are deleted with the worktree.
 - Sizes are estimates. Copies shared between two items you delete together free more than shown.
 - Caches and `node_modules` under 1 MB are not listed.
+
+## License
+
+MIT
