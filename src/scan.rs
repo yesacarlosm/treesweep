@@ -23,6 +23,9 @@ const LOCKFILES: [&str; 6] = [
     "bun.lockb",
     "npm-shrinkwrap.json",
 ];
+/// Files that pin the exact versions a Python environment was made from.
+const PYTHON_LOCKFILES: [&str; 4] = ["uv.lock", "poetry.lock", "Pipfile.lock", "pdm.lock"];
+const PYTHON_PROGRAMS: [&str; 6] = ["python", "Python", "uv", "pytest", "jupyter", "ipython"];
 const JS_CACHES: [&str; 5] = [".next", ".turbo", ".vite", ".parcel-cache", ".svelte-kit"];
 const PYTHON_CACHES: [&str; 4] = ["__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"];
 const CARGO_PROGRAMS: [&str; 3] = ["cargo", "rustc", "rustdoc"];
@@ -44,6 +47,14 @@ const PROJECT_FILES: [&str; 10] = [
     "build.gradle.kts",
     "CMakeLists.txt",
     "Makefile",
+];
+/// Files that show where a JavaScript or Python project starts.
+const PACKAGE_FILES: [&str; 5] = [
+    "package.json",
+    "pyproject.toml",
+    "requirements.txt",
+    "setup.py",
+    "Pipfile",
 ];
 /// Generated content that is never the reason to keep a worktree.
 const GENERATED: [&str; 9] = [
@@ -72,9 +83,13 @@ pub enum Kind {
     Rust,
     Swift,
     NodeModules,
+    /// A Python virtual environment.
+    Venv,
     Cache,
     /// `dist`, `build` and similar: usually generated, but not surely.
     Output,
+    /// Downloads a package tool shares between projects.
+    PackageCache,
 }
 
 impl Kind {
@@ -85,6 +100,8 @@ impl Kind {
             Self::StaleRecords => "Git records of worktrees that no longer exist",
             Self::Rust => "Rust builds",
             Self::NodeModules => "node_modules",
+            Self::Venv => "Python environments",
+            Self::PackageCache => "Shared package caches",
             Self::Cache => "Build caches",
             Self::Swift => "Swift builds",
             Self::Output => "Build output (check first)",
@@ -100,6 +117,8 @@ impl Kind {
             Self::Rust => "rust",
             Self::Swift => "swift",
             Self::NodeModules => "modules",
+            Self::Venv => "venv",
+            Self::PackageCache => "packages",
             Self::Cache => "cache",
             Self::Output => "output",
         }
@@ -120,6 +139,8 @@ pub struct Item {
     pub last_active: Option<SystemTime>,
     pub listed_bytes: u64,
     pub freed_bytes: u64,
+    /// The tool that cleans this decides what goes, so what it frees is not known before.
+    pub partial: bool,
     pub notes: Vec<String>,
     /// The main reason this is not suggested, short enough to start a row.
     pub caution: Option<String>,
@@ -145,6 +166,8 @@ pub struct Unsaved {
     pub changes: Vec<Stamp>,
     /// Ignored by git, and different from or missing in the main checkout.
     pub local: Vec<Stamp>,
+    /// Output folders that nothing shows how to make again.
+    pub outputs: Vec<Stamp>,
 }
 
 impl Item {
@@ -160,6 +183,7 @@ impl Item {
             last_active: None,
             listed_bytes: 0,
             freed_bytes: 0,
+            partial: false,
             notes: Vec::new(),
             caution: None,
             blocked: None,
@@ -170,7 +194,7 @@ impl Item {
         }
     }
 
-    fn idle_since(&mut self, last: Option<SystemTime>) {
+    pub fn idle_since(&mut self, last: Option<SystemTime>) {
         self.last_active = last;
         self.days_idle = last.map(|t| {
             SystemTime::now()
@@ -377,7 +401,7 @@ struct Discovery {
     repositories: Vec<PathBuf>,
     linked: Vec<PathBuf>,
     leftovers: Vec<PathBuf>,
-    /// Rust and Swift builds of projects that are not in git.
+    /// Rust builds, Swift builds and Python environments of projects that are not in git.
     loose: Vec<PathBuf>,
 }
 
@@ -396,7 +420,7 @@ fn discover(dir: &Path, depth: usize, found: &mut Discovery) {
     if depth >= DISCOVERY_DEPTH {
         return;
     }
-    let builds = ["target", ".build"].map(|name| dir.join(name));
+    let builds = ["target", ".build", ".venv", "venv"].map(|name| dir.join(name));
     found
         .loose
         .extend(builds.into_iter().filter(|p| loose_build(p).is_some()));
@@ -407,21 +431,24 @@ fn discover(dir: &Path, depth: usize, found: &mut Discovery) {
     }
 }
 
-/// Recognizes a Rust or Swift build in a project outside git.
+/// Recognizes a Rust build, Swift build or Python environment in a project outside git.
 ///
-/// Git cannot say here what is safe to delete, so the build tool's own signature has to.
+/// Git cannot say here what is safe to delete, so the tool's own signature has to.
 pub fn loose_build(path: &Path) -> Option<Kind> {
     const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
     let project = path.parent()?;
     if !path.symlink_metadata().ok()?.is_dir()
-        || !std::fs::read(path.join("CACHEDIR.TAG"))
-            .ok()?
-            .starts_with(SIGNATURE)
         || project.ancestors().any(|d| d.join(".git").exists())
     {
         return None;
     }
-    artifact_kind(path, project).filter(|k| matches!(k, Kind::Rust | Kind::Swift))
+    let signed =
+        || std::fs::read(path.join("CACHEDIR.TAG")).is_ok_and(|tag| tag.starts_with(SIGNATURE));
+    artifact_kind(path, project).filter(|kind| match kind {
+        Kind::Rust | Kind::Swift => signed(),
+        Kind::Venv => python_lockfile(project),
+        _ => false,
+    })
 }
 
 fn loose_item(path: &Path, roots: &[PathBuf], config: &Config, procs: &Procs) -> Option<Item> {
@@ -440,10 +467,23 @@ fn loose_item(path: &Path, roots: &[PathBuf], config: &Config, procs: &Procs) ->
     let usage = measure(&item.paths, &HashSet::new()).usage();
     item.listed_bytes = usage.listed;
     item.freed_bytes = usage.freed;
-    item.idle_since(usage.newest);
+    let (last, days) = if kind == Kind::Venv {
+        // Using an environment changes nothing in it, but working on the project does.
+        let mut walk = Walk::default();
+        let source = walk.visit(&item.checkout, &item.checkout);
+        (usage.newest.max(source), config.days.node_modules)
+    } else {
+        (usage.newest, config.days.rust)
+    };
+    item.idle_since(last);
     item.notes.push("project not in git".into());
-    item.blocked = artifact_block(&item, procs);
-    if !item.is_old(config.days.rust) {
+    item.blocked = artifact_block(&item, procs).or_else(|| {
+        let inside = (kind == Kind::Venv)
+            .then(|| checkout_inside(path))
+            .flatten()?;
+        Some(format!("holds another checkout: {}", inside.display()))
+    });
+    if !item.is_old(days) {
         item.caution = Some("RECENT".into());
     }
     item.ticked = item.blocked.is_none() && item.caution.is_none();
@@ -487,11 +527,7 @@ fn scan_checkout(
     procs: &Procs,
 ) -> Result<Vec<Item>> {
     let root = &checkout.record.path;
-    let mut walk = Walk {
-        ignored: ignored_folders(root)?,
-        ..Walk::default()
-    };
-    let newest_source = walk.visit(root, root);
+    let (walk, newest_source) = Walk::of(root)?;
     let (mut items, built) = artifacts(checkout, &walk, config, scope, procs)?;
     if scope.worktrees && !checkout.is_main {
         let newest = newest_source.max(built.tally.usage().newest);
@@ -521,7 +557,7 @@ fn worktree(
     item.tool = Some(tool(root, record.branch.as_deref()));
     item.branch.clone_from(&record.branch);
     item.head.clone_from(&record.head);
-    item.unsaved = unsaved(root, &checkout.main)?;
+    item.unsaved = unsaved(root, &checkout.main, walk)?;
     item.changes = item.unsaved.changes.len();
     let usage = measure(&item.paths, &built.paths)
         .merge(built.tally)
@@ -554,11 +590,22 @@ fn worktree(
             first.display()
         ));
     }
+    let outputs = &item.unsaved.outputs;
+    if !outputs.is_empty() {
+        let names: Vec<String> = outputs
+            .iter()
+            .map(|(p, ..)| p.strip_prefix(root).unwrap_or(p).display().to_string())
+            .collect();
+        item.notes
+            .push(format!("check first: {}", names.join(", ")));
+    }
     // Losing work matters most, so it comes before the other reasons.
     item.caution = if item.changes > 0 {
         Some(format!("{} UNCOMMITTED", item.changes))
     } else if !private.is_empty() {
         Some("LOCAL FILES".into())
+    } else if !item.unsaved.outputs.is_empty() {
+        Some("CHECK FIRST".into())
     } else if pr != Pr::Merged {
         Some(
             if pr == Pr::Unknown {
@@ -610,13 +657,13 @@ pub fn in_use(root: &Path, procs: &Procs) -> Option<String> {
     Some(format!("open in {program}"))
 }
 
-fn holds_other(walk: &Walk) -> Option<String> {
+pub fn holds_other(walk: &Walk) -> Option<String> {
     let nested = walk.nested.first()?;
     Some(format!("holds another checkout: {}", nested.display()))
 }
 
 /// Everything deleting this worktree would lose, checked when listing and again before deleting.
-pub fn unsaved(root: &Path, main: &Path) -> Result<Unsaved> {
+pub fn unsaved(root: &Path, main: &Path, walk: &Walk) -> Result<Unsaved> {
     let stamp = |rel: PathBuf| {
         let meta = root.join(&rel).symlink_metadata().ok();
         let modified = meta.as_ref().and_then(|m| m.modified().ok());
@@ -627,11 +674,24 @@ pub fn unsaved(root: &Path, main: &Path) -> Result<Unsaved> {
         .into_iter()
         .map(stamp)
         .collect();
-    Ok(Unsaved { changes, local })
+    let outputs = walk
+        .candidates
+        .iter()
+        .filter(|(kind, path)| *kind == Kind::Output && !rebuild(path).1 && holds_file(path))
+        .map(|(_, path)| {
+            let usage = measure(std::slice::from_ref(path), &HashSet::new()).usage();
+            (path.clone(), usage.newest, usage.listed)
+        })
+        .collect();
+    Ok(Unsaved {
+        changes,
+        local,
+        outputs,
+    })
 }
 
 /// Why a folder must stay when another checkout is somewhere inside it.
-pub fn nested_checkout(root: &Path, ignored: HashSet<PathBuf>) -> Option<String> {
+fn nested_checkout(root: &Path, ignored: HashSet<PathBuf>) -> Option<String> {
     let mut walk = Walk {
         ignored,
         ..Walk::default()
@@ -640,8 +700,19 @@ pub fn nested_checkout(root: &Path, ignored: HashSet<PathBuf>) -> Option<String>
     holds_other(&walk)
 }
 
+/// Whether there is any file inside, however deep.
+fn holds_file(dir: &Path) -> bool {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .into_iter()
+        .any(|e| match e.file_type().is_ok_and(|t| t.is_dir()) {
+            true => holds_file(&e.path()),
+            false => e.file_name() != ".DS_Store",
+        })
+}
+
 /// The folders git ignores as a whole, which means that they hold no tracked file.
-pub fn ignored_folders(root: &Path) -> Result<HashSet<PathBuf>> {
+fn ignored_folders(root: &Path) -> Result<HashSet<PathBuf>> {
     let ignored = git::ignored(root)?;
     Ok(ignored.into_iter().map(|p| root.join(p)).collect())
 }
@@ -697,17 +768,28 @@ fn same_content(a: &Path, b: &Path) -> bool {
 
 /// One pass over a checkout's own files.
 #[derive(Default)]
-struct Walk {
+pub struct Walk {
     ignored: HashSet<PathBuf>,
     candidates: Vec<(Kind, PathBuf)>,
     nested: Vec<PathBuf>,
-    /// Newest source file under each folder that has a `package.json`.
+    /// Newest source file under each folder that holds a JavaScript or Python project.
     packages: BTreeMap<PathBuf, Option<SystemTime>>,
 }
 
 impl Walk {
+    /// Looks through a checkout, and gives the newest change to its own files.
+    pub fn of(root: &Path) -> Result<(Self, Option<SystemTime>)> {
+        let mut walk = Self {
+            ignored: ignored_folders(root)?,
+            ..Self::default()
+        };
+        let newest = walk.visit(root, root);
+        Ok((walk, newest))
+    }
+
     fn visit(&mut self, dir: &Path, root: &Path) -> Option<SystemTime> {
         let mut newest = None;
+        let mut package = false;
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             let Ok(meta) = entry.metadata() else { continue };
@@ -716,11 +798,13 @@ impl Walk {
                 continue;
             }
             if !meta.is_dir() {
+                package |= PACKAGE_FILES.contains(&name.as_str())
+                    || PYTHON_LOCKFILES.contains(&name.as_str());
                 newest = newest.max(meta.modified().ok());
             } else if path.join(".git").exists() {
                 self.nested.push(path);
             } else if let Some(kind) = self.candidate(&path, root) {
-                match (kind == Kind::Output)
+                match may_hold_checkout(kind)
                     .then(|| checkout_inside(&path))
                     .flatten()
                 {
@@ -731,7 +815,7 @@ impl Walk {
                 newest = newest.max(self.visit(&path, root));
             }
         }
-        if dir.join("package.json").is_file() {
+        if package {
             self.packages.insert(dir.to_path_buf(), newest);
         }
         newest
@@ -739,8 +823,16 @@ impl Walk {
 
     /// Source folders can be called `build` too, so output also has to be ignored.
     fn candidate(&self, path: &Path, root: &Path) -> Option<Kind> {
-        artifact_kind(path, root).filter(|k| *k != Kind::Output || self.ignored.contains(path))
+        let ignored = || up_to(path, root).any(|d| self.ignored.contains(d));
+        artifact_kind(path, root).filter(|k| *k != Kind::Output || ignored())
     }
+}
+
+/// Whether people may keep a repository of their own in this kind of folder.
+///
+/// Python clones the packages installed from git for editing into the environment itself.
+pub fn may_hold_checkout(kind: Kind) -> bool {
+    matches!(kind, Kind::Output | Kind::Venv)
 }
 
 /// Finds a repository or worktree anywhere inside a folder.
@@ -779,6 +871,9 @@ pub fn artifact_kind(path: &Path, root: &Path) -> Option<Kind> {
             .join("package.json")
             .is_file()
             .then_some(Kind::NodeModules);
+    }
+    if name == ".venv" || name == "venv" {
+        return path.join("pyvenv.cfg").is_file().then_some(Kind::Venv);
     }
     if PYTHON_CACHES.contains(&name) {
         return Some(Kind::Cache);
@@ -853,6 +948,15 @@ fn artifacts(
                     lockfile_folder(&key, root).is_some(),
                 )
             }
+            Kind::Venv => {
+                let project = key.parent().unwrap_or(root);
+                let source = walk.packages.get(project).copied().flatten();
+                (
+                    usage.newest.max(source),
+                    config.days.node_modules,
+                    python_lockfile(project),
+                )
+            }
             Kind::Rust | Kind::Swift => (usage.newest, config.days.rust, true),
             _ => (usage.newest, config.days.caches, true),
         };
@@ -862,7 +966,7 @@ fn artifacts(
         item.idle_since(last);
         item.blocked = artifact_block(&item, procs);
         if kind == Kind::Output {
-            item.notes.push(rebuild_note(&key));
+            item.notes.push(rebuild(&key).0);
         }
         item.caution = if kind == Kind::Output {
             Some("CHECK FIRST".into())
@@ -881,15 +985,21 @@ fn artifacts(
         paths: items.iter().flat_map(|i| i.paths.clone()).collect(),
         tally: tallies.into_iter().fold(Tally::default(), Tally::merge),
     };
-    items.retain(|i| i.kind == Kind::Rust || i.listed_bytes >= SMALLEST);
+    // Inside a worktree, even a small folder to check must be seen before both are deleted.
+    let to_check = |i: &Item| {
+        !checkout.is_main
+            && i.kind == Kind::Output
+            && i.paths.iter().any(|p| !rebuild(p).1 && holds_file(p))
+    };
+    items.retain(|i| i.kind == Kind::Rust || i.listed_bytes >= SMALLEST || to_check(i));
     Ok((items, measured))
 }
 
-/// How an output folder can be made again, as far as the project tells.
-fn rebuild_note(path: &Path) -> String {
+/// How an output folder can be made again, and whether the project has a command for it.
+fn rebuild(path: &Path) -> (String, bool) {
     match path.file_name().and_then(|n| n.to_str()) {
-        Some(".sst") => return "may hold SST deployment records".into(),
-        Some("coverage") => return "usually a test report".into(),
+        Some(".sst") => return ("may hold SST deployment records".into(), false),
+        Some("coverage") => return ("usually a test report".into(), false),
         _ => {}
     }
     let command = path
@@ -898,8 +1008,11 @@ fn rebuild_note(path: &Path) -> String {
         .and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok())
         .and_then(|json| Some(json.get("scripts")?.get("build")?.as_str()?.to_owned()));
     match command {
-        Some(command) => format!("rebuilt by: {}", console::truncate_str(&command, 40, "…")),
-        None => "no build command found".into(),
+        Some(command) => {
+            let short = console::truncate_str(&command, 40, "…");
+            (format!("rebuilt by: {short}"), true)
+        }
+        None => ("no build command found".into(), false),
     }
 }
 
@@ -908,6 +1021,11 @@ pub fn artifact_block(item: &Item, procs: &Procs) -> Option<String> {
     let busy = match item.kind {
         Kind::Rust => procs.named_inside(&CARGO_PROGRAMS, &item.checkout),
         Kind::Swift => procs.named_inside(&SWIFT_PROGRAMS, &item.checkout),
+        Kind::Venv => item.paths.iter().filter_map(|p| p.parent()).find_map(|p| {
+            // Python on macOS hides which environment it runs from, but not the script.
+            let mentioned = || procs.mentions(p).then_some("a running program");
+            procs.named_inside(&PYTHON_PROGRAMS, p).or_else(mentioned)
+        }),
         // Node programs have nothing to do with Python caches.
         Kind::Cache if item.paths.iter().any(|p| is_python_cache(p)) => None,
         _ => item
@@ -939,6 +1057,10 @@ fn lockfile_folder(dir: &Path, root: &Path) -> Option<PathBuf> {
     up_to(dir, root)
         .find(|d| LOCKFILES.iter().any(|l| d.join(l).is_file()))
         .map(Path::to_path_buf)
+}
+
+fn python_lockfile(dir: &Path) -> bool {
+    PYTHON_LOCKFILES.iter().any(|l| dir.join(l).is_file())
 }
 
 fn is_heavy(name: &str) -> bool {

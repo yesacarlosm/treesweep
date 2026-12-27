@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::caches;
 use crate::disk::measure;
 use crate::git;
 use crate::procs::Procs;
 use crate::scan::{
-    Item, Kind, artifact_block, artifact_kind, checkout_inside, ignored_folders, in_use,
-    linked_git_dir, loose_build, nested_checkout, unsaved, worktree_block,
+    Item, Kind, Walk, artifact_block, artifact_kind, checkout_inside, holds_other, in_use,
+    linked_git_dir, loose_build, may_hold_checkout, unsaved, worktree_block,
 };
 
 pub fn remove(item: &Item) -> Result<()> {
@@ -20,7 +21,8 @@ pub fn remove(item: &Item) -> Result<()> {
         Kind::Worktree => remove_worktree(item, &procs),
         Kind::Leftover => remove_leftover(&item.checkout, &procs),
         Kind::StaleRecords => git::run(&item.checkout, &["worktree", "prune"]).map(drop),
-        Kind::Rust | Kind::Swift | Kind::NodeModules | Kind::Cache | Kind::Output => {
+        Kind::PackageCache => caches::clean(item, &procs),
+        Kind::Rust | Kind::Swift | Kind::NodeModules | Kind::Venv | Kind::Cache | Kind::Output => {
             remove_artifact(item, &procs)
         }
     }
@@ -42,10 +44,11 @@ fn remove_worktree(item: &Item, procs: &Procs) -> Result<()> {
     if let Some(reason) = worktree_block(root, record, procs)? {
         bail!("{reason}");
     }
-    if let Some(reason) = nested_checkout(root, ignored_folders(root)?) {
+    let (walk, _) = Walk::of(root)?;
+    if let Some(reason) = holds_other(&walk) {
         bail!("{reason}");
     }
-    if unsaved(root, &main)? != item.unsaved || git::head(root)? != item.head {
+    if unsaved(root, &main, &walk)? != item.unsaved || git::head(root)? != item.head {
         bail!("it changed since the list was made; run treesweep again");
     }
     let mut args = vec!["worktree".into(), "remove".into()];
@@ -86,9 +89,13 @@ fn remove_artifact(item: &Item, procs: &Procs) -> Result<()> {
             bail!("{} changed since the list was made", path.display());
         }
         // These may hold someone's own files, so any newer content or checkout stops it.
+        if may_hold_checkout(item.kind)
+            && let Some(checkout) = checkout_inside(path)
+        {
+            bail!("it holds another checkout: {}", checkout.display());
+        }
         if item.kind == Kind::Output
-            && (checkout_inside(path).is_some()
-                || measure(&item.paths, &HashSet::new()).usage().newest != item.last_active)
+            && (measure(&item.paths, &HashSet::new()).usage().newest != item.last_active)
         {
             bail!("{} changed since the list was made", path.display());
         }

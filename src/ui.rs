@@ -70,6 +70,7 @@ impl Widths {
 fn row(item: &Item, shown: &[&Item], widths: Widths) -> String {
     let freed = match item.kind {
         Kind::StaleRecords => String::new(),
+        _ if item.partial => "?".into(),
         _ => size(item.freed_bytes),
     };
     let text = format!(
@@ -112,7 +113,7 @@ fn details(item: &Item, label: &str, name_width: usize) -> String {
     line
 }
 
-pub fn print_list(report: &Report) {
+pub fn print_list(report: &Report, footer: &str) {
     if report.items.is_empty() {
         println!("Nothing to clean.");
         return;
@@ -144,11 +145,17 @@ pub fn print_list(report: &Report) {
         plural(ticked.len(), "item"),
         size(total(&ticked))
     );
+    if report.items.iter().any(|i| i.partial) {
+        println!("\"?\" means that only the tool itself knows how much it can free.");
+    }
     println!(
         "Sizes show what deleting really frees; \"listed\" is the size the folder appears to have."
     );
     if report.items.iter().any(|i| parent(i, &all).is_some()) {
         println!("Deleting a worktree also deletes the folders under it (└).");
+    }
+    if !footer.is_empty() {
+        println!("{footer}");
     }
 }
 
@@ -168,6 +175,21 @@ fn without_covered<'a>(items: &[&'a Item]) -> Vec<&'a Item> {
         .iter()
         .filter(|i| i.kind == Kind::Worktree || !worktrees.contains(&i.checkout))
         .copied()
+        .collect()
+}
+
+/// Adds under each worktree the folders that go away with it.
+fn with_contents<'a>(items: &[&'a Item], report: &'a Report) -> Vec<&'a Item> {
+    items
+        .iter()
+        .flat_map(|item| {
+            let inside = report.items.iter().filter(move |i| {
+                item.kind == Kind::Worktree
+                    && i.kind != Kind::Worktree
+                    && i.checkout == item.checkout
+            });
+            std::iter::once(*item).chain(inside)
+        })
         .collect()
 }
 
@@ -215,12 +237,13 @@ fn tick_row(item: &Item, shown: &[&Item], widths: Widths, columns: usize) -> Str
 }
 
 /// Asks for a final yes, then for each item that would lose unsaved work.
-pub fn confirm(items: Vec<&Item>) -> Result<Vec<&Item>> {
-    let widths = Widths::of(&items);
+pub fn confirm<'a>(items: Vec<&'a Item>, report: &'a Report) -> Result<Vec<&'a Item>> {
+    let shown = with_contents(&items, report);
+    let widths = Widths::of(&shown);
     let print = |group: &[&Item]| {
-        for item in group {
+        for item in with_contents(group, report) {
             let kind = style(item.kind.title()).dim();
-            eprintln!("  {}  {kind}", row(item, &items, widths));
+            eprintln!("  {}  {kind}", row(item, &shown, widths));
         }
     };
     let (suggested, added): (Vec<&Item>, Vec<&Item>) = items.iter().partition(|i| i.ticked);
@@ -234,8 +257,18 @@ pub fn confirm(items: Vec<&Item>) -> Result<Vec<&Item>> {
         eprintln!("\n{}", style(title).red().bold());
         print(&added);
     }
+    let more = if items.iter().any(|i| i.partial) {
+        ", plus what the tools marked ? find unused"
+    } else {
+        ""
+    };
+    let branches = if items.iter().any(|i| i.kind == Kind::Worktree) {
+        " Branches are kept."
+    } else {
+        ""
+    };
     eprintln!(
-        "\nFrees about {}. This cannot be undone. Branches are kept.\n",
+        "\nFrees about {}{more}. This cannot be undone.{branches}\n",
         size(total(&items))
     );
     let mut question = format!("Type yes to delete {}", plural(items.len(), "item"));
@@ -314,5 +347,44 @@ mod tests {
         assert_eq!(label(&inside, &shown), "└ core/target");
         assert_eq!(label(&elsewhere, &shown), "app/target");
         assert_eq!(label(&inside, &[&inside]), "app/one/core/target");
+    }
+
+    #[test]
+    fn confirmation_should_show_what_goes_away_with_a_worktree() {
+        let item = |kind, name: &str, checkout: &str| {
+            Item::new(kind, name.into(), Vec::new(), PathBuf::from(checkout))
+        };
+        let report = Report {
+            items: vec![
+                item(Kind::Worktree, "app/one", "/one"),
+                item(Kind::Output, "app/one/.sst", "/one"),
+                item(Kind::Rust, "app/target", "/app"),
+            ],
+            warnings: Vec::new(),
+        };
+        let names = |chosen: &[&Item]| -> Vec<String> {
+            with_contents(chosen, &report)
+                .iter()
+                .map(|i| i.name.clone())
+                .collect()
+        };
+        assert_eq!(names(&[&report.items[0]]), ["app/one", "app/one/.sst"]);
+        assert_eq!(names(&[&report.items[2]]), ["app/target"]);
+    }
+
+    #[test]
+    fn unknown_savings_should_not_look_like_a_promise() {
+        let mut item = Item::new(
+            Kind::PackageCache,
+            "uv".into(),
+            Vec::new(),
+            PathBuf::from("/uv"),
+        );
+        item.partial = true;
+        item.listed_bytes = 60_000_000_000;
+        let line = row(&item, &[&item], Widths::of(&[&item]));
+        assert!(line.trim_start().starts_with("?  uv"), "{line}");
+        assert!(line.contains("(60.0 GB listed)"), "{line}");
+        assert_eq!(total(&[&item]), 0);
     }
 }

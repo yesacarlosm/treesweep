@@ -33,6 +33,8 @@ pub struct Config {
     pub folders: Vec<PathBuf>,
     /// Folders where coding agents keep worktrees outside the repository.
     pub agent_folders: Vec<PathBuf>,
+    /// Ask GitHub once a day whether a newer version is out.
+    pub update_check: bool,
     pub days: Days,
 }
 
@@ -46,6 +48,7 @@ impl Default for Config {
         Self {
             folders: Vec::new(),
             agent_folders: agent_folders.iter().map(PathBuf::from).collect(),
+            update_check: true,
             days: Days::default(),
         }
     }

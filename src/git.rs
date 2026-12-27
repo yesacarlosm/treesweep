@@ -251,14 +251,58 @@ impl Pr {
     }
 }
 
-pub fn pull_request(dir: &Path, branch: &str, head: &str) -> Pr {
+/// Access tokens of the other GitHub accounts that `gh` is signed in to.
+///
+/// They are only passed back to `gh`, and never shown or saved.
+fn other_accounts() -> &'static [String] {
     #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Row {
-        state: String,
-        head_ref_oid: String,
+    struct Status {
+        hosts: std::collections::HashMap<String, Vec<Account>>,
     }
-    let out = Command::new("gh")
+    #[derive(serde::Deserialize)]
+    struct Account {
+        login: String,
+        active: bool,
+    }
+    const HOST: &str = "github.com";
+    static TOKENS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let gh = |args: &[&str]| {
+        let out = Command::new("gh")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    TOKENS.get_or_init(|| {
+        let status = gh(&["auth", "status", "--hostname", HOST, "--json", "hosts"])
+            .and_then(|json| serde_json::from_slice::<Status>(&json).ok());
+        let accounts = status.and_then(|mut s| s.hosts.remove(HOST));
+        accounts
+            .unwrap_or_default()
+            .iter()
+            .filter(|a| !a.active)
+            .filter_map(|a| gh(&["auth", "token", "--hostname", HOST, "--user", &a.login]))
+            .filter_map(|token| Some(String::from_utf8(token).ok()?.trim().to_owned()))
+            .filter(|token| !token.is_empty())
+            .collect()
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Row {
+    state: String,
+    head_ref_oid: String,
+}
+
+/// The branch's pull requests, asked as the active account or as the one `token` belongs to.
+fn pull_requests(dir: &Path, branch: &str, token: Option<&str>) -> Option<Vec<Row>> {
+    let mut gh = Command::new("gh");
+    if let Some(token) = token {
+        gh.env("GH_TOKEN", token);
+    }
+    let out = gh
         .args([
             "pr",
             "list",
@@ -273,14 +317,22 @@ pub fn pull_request(dir: &Path, branch: &str, head: &str) -> Pr {
         ])
         .current_dir(dir)
         .stdin(Stdio::null())
-        .output();
-    let Ok(out) = out else { return Pr::Unknown };
-    let Some(rows) = out
-        .status
-        .success()
-        .then(|| serde_json::from_slice::<Vec<Row>>(&out.stdout).ok())
-        .flatten()
-    else {
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+pub fn pull_request(dir: &Path, branch: &str, head: &str) -> Pr {
+    // A private repository may only be visible to an account that is not the active one.
+    let answer = pull_requests(dir, branch, None).or_else(|| {
+        other_accounts()
+            .iter()
+            .find_map(|token| pull_requests(dir, branch, Some(token)))
+    });
+    let Some(rows) = answer else {
         return Pr::Unknown;
     };
     if rows.iter().any(|r| r.state == "OPEN") {

@@ -1,5 +1,6 @@
 //! Lists old git worktrees and generated folders, then deletes the ones you tick.
 
+mod caches;
 mod config;
 mod disk;
 mod git;
@@ -9,6 +10,7 @@ mod scan;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod update;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -21,7 +23,7 @@ use clap::{Args, Parser, Subcommand};
 use config::Config;
 use scan::{Item, Kind, Scope, printable, scan};
 
-/// List and delete old git worktrees, Rust builds, node_modules and build caches.
+/// List and delete old git worktrees, builds, node_modules, Python environments and caches.
 ///
 /// Without a command it lists everything, lets you tick what to delete, and asks before deleting.
 #[derive(Parser)]
@@ -38,10 +40,10 @@ struct Options {
     /// Days without activity before worktrees, Rust builds and caches count as old
     #[arg(long, global = true, value_name = "N")]
     days: Option<u64>,
-    /// Days without activity before node_modules counts as old
+    /// Days without activity before node_modules and Python environments count as old
     #[arg(long, global = true, value_name = "N")]
     node_days: Option<u64>,
-    /// Do not ask GitHub about pull requests
+    /// Do not ask GitHub about pull requests or a newer version
     #[arg(long, global = true)]
     offline: bool,
 }
@@ -53,9 +55,14 @@ enum Command {
         /// Print JSON
         #[arg(long)]
         json: bool,
+        /// List the shared package caches instead
+        #[arg(long)]
+        caches: bool,
     },
     /// Only Rust build folders
     Rust,
+    /// Clean the shared caches of uv, pnpm, npm and Bun with their own commands
+    Caches,
     /// Delete one worktree, by folder or branch name
     Rm { name: String },
     /// Choose the folders to scan
@@ -76,6 +83,9 @@ enum ConfigAction {
     /// Stop scanning a folder
     Remove { folder: String },
 }
+
+const CACHES_HINT: &str =
+    "Shared caches of uv, pnpm, npm and Bun are not in this list; see `treesweep caches`.";
 
 /// Set once files start being deleted, so cancelling never claims that nothing was.
 static DELETING: AtomicBool = AtomicBool::new(false);
@@ -153,13 +163,28 @@ fn run(cli: Cli) -> Result<ExitCode> {
         other_builds: true,
         pull_requests: !cli.options.offline,
     };
-    match cli.command {
-        Some(Command::List { json }) => {
-            let report = look(&config, everything)?;
+    let json = matches!(cli.command, Some(Command::List { json: true, .. }));
+    let update = (config.update_check && !cli.options.offline && !json && is_interactive())
+        .then(update::check);
+    let result = act(cli.command, &config, everything);
+    if let Some(notice) = update.and_then(|u| u.join().ok()).flatten() {
+        eprintln!("\n{notice}");
+    }
+    result
+}
+
+fn act(command: Option<Command>, config: &Config, everything: Scope) -> Result<ExitCode> {
+    match command {
+        Some(Command::List { json, caches }) => {
+            let (report, footer) = if caches {
+                (look_at_caches()?, "")
+            } else {
+                (look(config, everything)?, CACHES_HINT)
+            };
             if json {
                 println!("{}", serde_json::to_string_pretty(&report.items)?);
             } else {
-                ui::print_list(&report);
+                ui::print_list(&report, footer);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -170,10 +195,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 pull_requests: false,
                 ..everything
             };
-            pick_and_delete(&config, only_rust)
+            need_terminal()?;
+            pick_and_delete(&look(config, only_rust)?)
         }
-        Some(Command::Rm { name }) => remove_named(&config, everything, &name),
-        _ => pick_and_delete(&config, everything),
+        Some(Command::Caches) => {
+            need_terminal()?;
+            pick_and_delete(&look_at_caches()?)
+        }
+        Some(Command::Rm { name }) => remove_named(config, everything, &name),
+        _ => {
+            need_terminal()?;
+            pick_and_delete(&look(config, everything)?)
+        }
     }
 }
 
@@ -216,11 +249,21 @@ fn look(config: &Config, scope: Scope) -> Result<scan::Report> {
     Ok(report)
 }
 
-fn pick_and_delete(config: &Config, scope: Scope) -> Result<ExitCode> {
-    need_terminal()?;
-    let report = look(config, scope)?;
-    match ui::choose(&report)? {
-        Some(items) if !items.is_empty() => delete(items),
+fn look_at_caches() -> Result<scan::Report> {
+    let term = console::Term::stderr();
+    if term.is_term() {
+        let _ = term.write_str("Measuring package caches, which can take a minute...");
+    }
+    let report = caches::list();
+    if term.is_term() {
+        let _ = term.clear_line();
+    }
+    report
+}
+
+fn pick_and_delete(report: &scan::Report) -> Result<ExitCode> {
+    match ui::choose(report)? {
+        Some(items) if !items.is_empty() => delete(items, report),
         _ => {
             eprintln!("Nothing deleted.");
             Ok(ExitCode::SUCCESS)
@@ -230,14 +273,8 @@ fn pick_and_delete(config: &Config, scope: Scope) -> Result<ExitCode> {
 
 fn remove_named(config: &Config, scope: Scope, name: &str) -> Result<ExitCode> {
     need_terminal()?;
-    let report = look(
-        config,
-        Scope {
-            rust: false,
-            other_builds: false,
-            ..scope
-        },
-    )?;
+    // Builds are included, to show what goes away with the worktree.
+    let report = look(config, scope)?;
     let matches: Vec<&Item> = report
         .items
         .iter()
@@ -254,7 +291,7 @@ fn remove_named(config: &Config, scope: Scope, name: &str) -> Result<ExitCode> {
             if let Some(reason) = &item.blocked {
                 bail!("{} is kept: {reason}", item.name);
             }
-            delete(vec![item])
+            delete(vec![item], &report)
         }
         many => {
             let names: Vec<&str> = many.iter().map(|i| i.name.as_str()).collect();
@@ -263,8 +300,8 @@ fn remove_named(config: &Config, scope: Scope, name: &str) -> Result<ExitCode> {
     }
 }
 
-fn delete(items: Vec<&Item>) -> Result<ExitCode> {
-    let items = ui::confirm(items)?;
+fn delete(items: Vec<&Item>, report: &scan::Report) -> Result<ExitCode> {
+    let items = ui::confirm(items, report)?;
     if items.is_empty() {
         eprintln!("Nothing deleted.");
         return Ok(ExitCode::SUCCESS);
@@ -275,6 +312,7 @@ fn delete(items: Vec<&Item>) -> Result<ExitCode> {
     DELETING.store(true, Ordering::SeqCst);
     for item in items {
         match remove::remove(item) {
+            Ok(()) if item.kind == Kind::PackageCache => eprintln!("cleaned  {}", item.name),
             Ok(()) => eprintln!("deleted  {}", item.name),
             Err(e) => {
                 failed = true;
@@ -358,7 +396,7 @@ fn show(config: &Config) -> Result<()> {
     }
     let d = &config.days;
     println!(
-        "\nOld after: worktrees {}d, Rust {}d, caches {}d, node_modules {}d",
+        "\nOld after: worktrees {}d, Rust {}d, caches {}d, node_modules and Python {}d",
         d.worktrees, d.rust, d.caches, d.node_modules
     );
     Ok(())

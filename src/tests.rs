@@ -1,6 +1,7 @@
 //! Safety rules, checked against real throwaway repositories.
 
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -50,6 +51,7 @@ impl Lab {
         let config = Config {
             folders: vec![self.root.join("code")],
             agent_folders: vec![],
+            update_check: false,
             days: Days {
                 worktrees: 0,
                 rust: 0,
@@ -640,4 +642,198 @@ fn text_from_a_repository_should_not_reach_the_terminal_as_codes() {
     // Only what is shown changes: the real folder is still the one deleted.
     remove(&lab.find(Kind::Worktree, &odd).unwrap()).unwrap();
     assert!(!odd.exists() && path.exists());
+}
+
+#[test]
+fn worktree_with_output_nothing_rebuilds_should_say_check_first() {
+    let (lab, path) = lab_with_output();
+    write(&path.join("dist/mine"), "a small file");
+    let item = lab.find(Kind::Worktree, &path).unwrap();
+    assert_eq!(item.caution.as_deref(), Some("CHECK FIRST"));
+    assert!(!item.ticked);
+    assert!(item.notes.contains(&"check first: dist".to_owned()));
+    // Small folders are normally left out, but not when a worktree would take them along.
+    assert!(lab.find(Kind::Output, &path.join("dist")).is_some());
+    let package = r#"{"scripts":{"build":"vite build"}}"#;
+    write(&path.join("package.json"), package);
+    commit(&path, "add a build command");
+    let item = lab.find(Kind::Worktree, &path).unwrap();
+    assert_ne!(item.caution.as_deref(), Some("CHECK FIRST"));
+}
+
+#[test]
+fn empty_output_should_not_need_a_check() {
+    let (lab, path) = lab_with_output();
+    fs::create_dir_all(path.join("dist/deep")).unwrap();
+    let item = lab.find(Kind::Worktree, &path).unwrap();
+    assert_ne!(item.caution.as_deref(), Some("CHECK FIRST"));
+}
+
+#[test]
+fn output_added_or_changed_after_listing_should_keep_the_worktree() {
+    let (lab, path) = lab_with_output();
+    let before = lab.find(Kind::Worktree, &path).unwrap();
+    write(&path.join("dist/mine"), "a");
+    assert!(remove(&before).is_err());
+    let listed = lab.find(Kind::Worktree, &path).unwrap();
+    write(&path.join("dist/more"), "b");
+    assert!(remove(&listed).is_err());
+    remove(&lab.find(Kind::Worktree, &path).unwrap()).unwrap();
+    assert!(!path.exists());
+}
+
+fn venv(project: &Path) -> PathBuf {
+    let venv = project.join(".venv");
+    write(&venv.join("pyvenv.cfg"), "home = /usr/bin\n");
+    big(&venv.join("lib/package.py"));
+    venv
+}
+
+#[test]
+fn python_environment_should_be_ticked_only_with_a_lockfile() {
+    let lab = Lab::new();
+    write(&lab.repo.join(".gitignore"), ".venv/\n");
+    let path = venv(&lab.repo.join("api"));
+    write(&lab.repo.join("api/requirements.txt"), "six");
+    let item = lab.find(Kind::Venv, &path).unwrap();
+    assert_eq!(
+        (item.ticked, item.caution.as_deref()),
+        (false, Some("NO LOCKFILE"))
+    );
+    write(&lab.repo.join("api/uv.lock"), "");
+    let item = lab.find(Kind::Venv, &path).unwrap();
+    assert!(item.ticked);
+    remove(&item).unwrap();
+    assert!(!path.exists() && lab.repo.join("api/uv.lock").exists());
+}
+
+#[test]
+fn folder_called_venv_should_not_be_offered_without_its_signature() {
+    let lab = Lab::new();
+    write(&lab.repo.join(".gitignore"), "venv/\n");
+    write(&lab.repo.join("uv.lock"), "");
+    big(&lab.repo.join("venv/notes"));
+    assert!(lab.find(Kind::Venv, &lab.repo.join("venv")).is_none());
+}
+
+#[test]
+fn python_environment_outside_git_should_need_a_lockfile() {
+    let lab = Lab::new();
+    let project = lab.root.join("code/loose/api");
+    let path = venv(&project);
+    assert!(lab.find(Kind::Venv, &path).is_none());
+    write(&project.join("uv.lock"), "");
+    let item = lab.find(Kind::Venv, &path).unwrap();
+    assert!(item.ticked);
+    fs::remove_file(project.join("uv.lock")).unwrap();
+    assert!(remove(&item).is_err());
+    write(&project.join("uv.lock"), "");
+    remove(&item).unwrap();
+    assert!(!path.exists() && project.join("uv.lock").exists());
+}
+
+#[test]
+fn recent_work_should_keep_a_python_environment() {
+    let lab = Lab::new();
+    write(&lab.repo.join(".gitignore"), ".venv/\n");
+    write(&lab.repo.join("uv.lock"), "");
+    let path = venv(&lab.repo);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+    for inside in ["pyvenv.cfg", "lib/package.py", "lib", ""] {
+        let file = fs::File::open(path.join(inside)).unwrap();
+        file.set_modified(old).unwrap();
+    }
+    write(&lab.repo.join("pyproject.toml"), "");
+    assert_eq!(lab.find(Kind::Venv, &path).unwrap().days_idle, Some(0));
+}
+
+#[test]
+fn python_environment_in_use_should_be_blocked() {
+    let lab = Lab::new();
+    write(&lab.repo.join(".gitignore"), ".venv/\n");
+    let path = venv(&lab.repo);
+    let python = path.join("bin/python");
+    fs::create_dir_all(path.join("bin")).unwrap();
+    copy_program(Path::new("/bin/sleep"), &python);
+    let mut program = Command::new(&python).arg("60").spawn().unwrap();
+    let blocked = lab.find(Kind::Venv, &path).unwrap().blocked;
+    program.kill().unwrap();
+    program.wait().unwrap();
+    assert!(blocked.is_some());
+}
+
+/// Copies a system program. macOS stops such copies unless they are signed again.
+fn copy_program(from: &Path, to: &Path) {
+    fs::copy(from, to).unwrap();
+    if cfg!(target_os = "macos") {
+        let mut sign = Command::new("codesign");
+        let out = sign.args(["-f", "-s", "-"]).arg(to).output().unwrap();
+        assert!(out.status.success());
+    }
+}
+
+#[test]
+fn python_environment_holding_a_repository_should_be_kept() {
+    let lab = Lab::new();
+    write(&lab.repo.join(".gitignore"), ".venv/\n.worktrees/\n");
+    write(&lab.repo.join("uv.lock"), "");
+    commit(&lab.repo, "python");
+    let worktree = lab.worktree("one");
+    let loose = lab.root.join("code/loose/api");
+    write(&loose.join("uv.lock"), "");
+    for project in [&lab.repo, &worktree, &loose] {
+        let path = venv(project);
+        let before = lab.find(Kind::Venv, &path).unwrap();
+        let clone = path.join("src/dep");
+        fs::create_dir_all(&clone).unwrap();
+        git(&clone, &["init", "-q"]);
+        let now = lab.find(Kind::Venv, &path);
+        assert!(now.is_none_or(|i| i.blocked.is_some()));
+        assert!(remove(&before).is_err());
+        assert!(clone.exists());
+    }
+    let blocked = lab.find(Kind::Worktree, &worktree).unwrap().blocked;
+    assert!(blocked.unwrap().contains("another checkout"));
+}
+
+#[test]
+fn python_environment_of_a_script_running_from_elsewhere_should_be_blocked() {
+    let lab = Lab::new();
+    write(&lab.repo.join(".gitignore"), ".venv/\n");
+    write(&lab.repo.join("uv.lock"), "");
+    let path = venv(&lab.repo);
+    // Like a background service: only its script is in the project.
+    let script = lab.repo.join("app.sh");
+    write(&script, "sleep 60 & wait\n");
+    let mut program = Command::new("sh")
+        .arg(&script)
+        .current_dir("/")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let blocked = lab.find(Kind::Venv, &path).unwrap().blocked;
+    let group = format!("-{}", program.id());
+    Command::new("kill").args(["--", &group]).status().unwrap();
+    program.wait().unwrap();
+    assert!(blocked.is_some());
+}
+
+#[test]
+fn lockfile_of_another_project_should_not_count_for_a_python_environment() {
+    let lab = Lab::new();
+    write(&lab.repo.join(".gitignore"), ".venv/\n");
+    write(&lab.repo.join("uv.lock"), "");
+    let path = venv(&lab.repo.join("tools"));
+    let item = lab.find(Kind::Venv, &path).unwrap();
+    assert_eq!(item.caution.as_deref(), Some("NO LOCKFILE"));
+}
+
+#[test]
+fn output_inside_an_ignored_folder_should_need_a_check() {
+    let (lab, path) = lab_with_output();
+    write(&path.join("notes/package.json"), "{}");
+    write(&lab.repo.join("notes/package.json"), "{}");
+    write(&path.join("notes/dist/mine"), "work");
+    let item = lab.find(Kind::Worktree, &path).unwrap();
+    assert_eq!(item.caution.as_deref(), Some("CHECK FIRST"));
 }

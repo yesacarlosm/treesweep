@@ -61,11 +61,58 @@ impl Procs {
             .map(|(name, _)| name.as_str())
     }
 
+    /// Whether one of these programs is running, on its own or through `node`.
+    pub fn running(&self, programs: &[&str]) -> bool {
+        self.commands
+            .iter()
+            .any(|c| arguments(c, programs).is_some())
+    }
+
+    /// Whether one of these package tools is installing something.
+    pub fn installing(&self, programs: &[&str]) -> bool {
+        const WORDS: [&str; 7] = ["install", "i", "ci", "add", "update", "up", "dlx"];
+        self.commands.iter().any(|c| {
+            arguments(c, programs).is_some_and(|mut rest| rest.any(|a| WORDS.contains(&a)))
+        })
+    }
+
     /// Whether a running command line mentions something inside `dir`.
     pub fn mentions(&self, dir: &Path) -> bool {
         let needle = format!("{}/", dir.display());
         self.commands.iter().any(|c| c.contains(&needle))
     }
+}
+
+/// The program files and libraries that running programs were loaded from.
+pub fn running_files() -> Result<Vec<PathBuf>> {
+    let out = Command::new("lsof")
+        .args(["-a", "-d", "txt", "-Fn"])
+        .output()
+        .context("cannot run lsof, which shows the programs in use")?;
+    let files: Vec<PathBuf> = out
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter_map(|line| line.strip_prefix(b"n"))
+        .map(unescape)
+        .collect();
+    if files.is_empty() {
+        bail!("lsof listed no programs, so packages in use cannot be protected");
+    }
+    Ok(files)
+}
+
+/// What follows the program's name, when a command line runs one of these programs.
+fn arguments<'a>(
+    command: &'a str,
+    programs: &[&str],
+) -> Option<impl Iterator<Item = &'a str> + use<'a>> {
+    let mut words = command.split_whitespace();
+    let named = |word: &str| programs.contains(&word.rsplit('/').next().unwrap_or(word));
+    let first = words.next()?;
+    if named(first) || (first.ends_with("node") && named(words.next()?)) {
+        return Some(words);
+    }
+    None
 }
 
 /// lsof prints unusual bytes as `\xNN`.
@@ -92,6 +139,21 @@ fn unescape(raw: &[u8]) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_tools_should_be_recognized_by_program_and_not_by_mention() {
+        let procs = |command: &str| Procs {
+            cwds: Vec::new(),
+            commands: vec![command.to_owned()],
+        };
+        let npm = ["npm", "npm-cli.js"];
+        assert!(procs("npm install left-pad").installing(&npm));
+        assert!(procs("/opt/bin/node /opt/bin/npm ci").installing(&npm));
+        assert!(!procs("npm exec some-server").installing(&npm));
+        assert!(!procs("vim npm install").installing(&npm));
+        assert!(procs("/home/me/.local/bin/uv run x").running(&["uv"]));
+        assert!(!procs("grep uv").running(&["uv"]));
+    }
 
     #[test]
     fn unescape_should_decode_accented_folder_names() {

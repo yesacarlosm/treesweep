@@ -57,8 +57,6 @@ impl Lab {
 
     /// Lists with a `gh` that prints `answer`, or that fails when there is none.
     fn list(&self, answer: Option<&str>) -> serde_json::Value {
-        let bin = self.root.join("bin");
-        fs::create_dir_all(&bin).unwrap();
         fs::write(self.root.join("answer"), answer.unwrap_or_default()).unwrap();
         // It only answers for the right branch, so a wrong question fails the test.
         let script = format!(
@@ -69,6 +67,13 @@ impl Lab {
                 "exit 1".into()
             }
         );
+        self.list_with(&script)
+    }
+
+    /// Lists with this script as `gh`.
+    fn list_with(&self, script: &str) -> serde_json::Value {
+        let bin = self.root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
         let gh = bin.join("gh");
         fs::write(&gh, script).unwrap();
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
@@ -76,6 +81,7 @@ impl Lab {
         let out = Command::new(env!("CARGO_BIN_EXE_treesweep"))
             .args(["list", "--json"])
             .env("PATH", path)
+            .env_remove("GH_TOKEN")
             .env("TREESWEEP_CONFIG", self.root.join("config.toml"))
             .output()
             .unwrap();
@@ -215,4 +221,28 @@ fn unusable_answer_should_not_be_suggested() {
             "{answer:?}"
         );
     }
+}
+
+#[test]
+fn repository_only_another_account_can_see_should_be_asked_with_that_account() {
+    let lab = Lab::new();
+    let answer = format!("[{}]", pr("MERGED", &lab.head()));
+    // The active account is refused, and so is any token but the second account's.
+    let script = |login: &str| {
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+  'auth status '*) echo '{{"hosts":{{"github.com":[{{"login":"work","active":true}},{{"login":"home","active":false}}]}}}}' ;;
+  'auth token '*'--user {login}') echo secret-token ;;
+  'pr list '*) [ "$GH_TOKEN" = secret-token ] && echo '{answer}' ;;
+  *) exit 9 ;;
+esac
+"#
+        )
+    };
+    let item = lab.list_with(&script("home"));
+    assert_eq!(verdict(&item), (true, None));
+    assert!(!item.to_string().contains("secret-token"));
+    let item = lab.list_with(&script("someone-else"));
+    assert_eq!(verdict(&item), (false, Some("PR UNKNOWN")));
 }
