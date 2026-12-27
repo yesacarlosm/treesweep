@@ -100,7 +100,7 @@ A cache that is in use is kept, with the reason:
 
 A program that hides both its folder and its package name cannot be recognized.
 
- A size of `?` means that the tool cannot say in advance how much it frees. Packages are downloaded again when a project needs them.
+A size of `?` means that the tool cannot say in advance how much it frees. Packages are downloaded again when a project needs them.
 
 ## Updates
 
