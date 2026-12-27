@@ -5,7 +5,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use tempfile::TempDir;
 
@@ -82,9 +82,10 @@ fn an_answer_that_is_not_a_folder_should_be_ignored() {
     }
 }
 
-/// Copies `sleep`. macOS stops such copies unless they are signed again.
-fn copy_sleep(to: &Path) {
-    fs::copy("/bin/sleep", to).unwrap();
+/// Copies `bash`, because on some systems `sleep` only works under its own name.
+/// macOS stops such copies unless they are signed again.
+fn copy_program(to: &Path) {
+    fs::copy("/bin/bash", to).unwrap();
     if cfg!(target_os = "macos") {
         let mut sign = Command::new("codesign");
         let out = sign.args(["-f", "-s", "-"]).arg(to).output().unwrap();
@@ -124,15 +125,20 @@ fn npx_packages_in_use_should_be_left_out() {
     lab.tool("npm", &format!("echo '{}'", npm.display()));
     // One is named on a command line. The other is a program started without its folder.
     let named = npm.join("_npx/bbbb2222/server");
-    copy_sleep(&named);
+    copy_program(&named);
     let hidden = npm.join("_npx/cccc3333/server");
-    copy_sleep(&hidden);
+    copy_program(&hidden);
     for key in ["aaaa1111", "bbbb2222", "cccc3333"] {
         make_old(&npm.join("_npx").join(key));
     }
     let start = |program: &Path, shown: &str| {
         use std::os::unix::process::CommandExt;
-        Command::new(program).arg0(shown).arg("60").spawn().unwrap()
+        Command::new(program)
+            .arg0(shown)
+            .args(["-c", "read -r line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap()
     };
     let mut running = [
         start(&named, named.to_str().unwrap()),
@@ -140,6 +146,7 @@ fn npx_packages_in_use_should_be_left_out() {
     ];
     let items = lab.list();
     for program in &mut running {
+        assert!(program.try_wait().unwrap().is_none(), "it stopped early");
         program.kill().unwrap();
         program.wait().unwrap();
     }

@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 
 use tempfile::TempDir;
 
@@ -334,15 +334,9 @@ fn python_caches_should_not_be_held_by_a_node_program() {
     let cache = lab.repo.join("__pycache__");
     write(&cache.join("a.pyc"), &"x".repeat(2_000_000));
     let node = lab.root.join("node");
-    fs::copy("/bin/sleep", &node).unwrap();
-    let mut program = Command::new(&node)
-        .arg("30")
-        .current_dir(&lab.repo)
-        .spawn()
-        .unwrap();
+    let program = start_copy(&node, &lab.repo);
     let blocked = lab.find(Kind::Cache, &cache).unwrap().blocked;
-    program.kill().unwrap();
-    program.wait().unwrap();
+    stop(program);
     assert_eq!(blocked, None);
 }
 
@@ -752,24 +746,37 @@ fn python_environment_in_use_should_be_blocked() {
     let lab = Lab::new();
     write(&lab.repo.join(".gitignore"), ".venv/\n");
     let path = venv(&lab.repo);
-    let python = path.join("bin/python");
-    fs::create_dir_all(path.join("bin")).unwrap();
-    copy_program(Path::new("/bin/sleep"), &python);
-    let mut program = Command::new(&python).arg("60").spawn().unwrap();
+    let program = start_copy(&path.join("bin/python"), Path::new("/"));
     let blocked = lab.find(Kind::Venv, &path).unwrap().blocked;
-    program.kill().unwrap();
-    program.wait().unwrap();
+    stop(program);
     assert!(blocked.is_some());
 }
 
-/// Copies a system program. macOS stops such copies unless they are signed again.
-fn copy_program(from: &Path, to: &Path) {
-    fs::copy(from, to).unwrap();
+/// Starts a program under another name and place, which waits until it is stopped.
+///
+/// It copies `bash` because on some systems `sleep` only works under its own name.
+/// macOS stops such copies unless they are signed again.
+fn start_copy(to: &Path, dir: &Path) -> Child {
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    fs::copy("/bin/bash", to).unwrap();
     if cfg!(target_os = "macos") {
         let mut sign = Command::new("codesign");
         let out = sign.args(["-f", "-s", "-"]).arg(to).output().unwrap();
         assert!(out.status.success());
     }
+    Command::new(to)
+        .args(["-c", "read -r line"])
+        .stdin(Stdio::piped())
+        .current_dir(dir)
+        .spawn()
+        .unwrap()
+}
+
+/// Stops it, after checking that it was really running until now.
+fn stop(mut program: Child) {
+    assert!(program.try_wait().unwrap().is_none(), "it stopped early");
+    program.kill().unwrap();
+    program.wait().unwrap();
 }
 
 #[test]
