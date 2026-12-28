@@ -15,7 +15,8 @@ jobs:
   check:
     strategy:
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        # GitHub often has no Mac free, so a push only runs Linux. Releases always test both.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["macos-latest", "ubuntu-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
