@@ -148,6 +148,24 @@ pub fn commits_only_here(dir: &Path) -> Result<u64> {
     out.parse().context("unexpected git output")
 }
 
+/// Whether the remote's default branch already holds HEAD, so nothing here is left to merge.
+///
+/// Uses what was last fetched. Without a known default branch the answer is no.
+pub fn nothing_to_merge(dir: &Path) -> bool {
+    let default = text(
+        dir,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    );
+    let names = match &default {
+        Ok(name) => vec![name.as_str()],
+        // Only a clone sets origin/HEAD.
+        Err(_) => vec!["refs/remotes/origin/main", "refs/remotes/origin/master"],
+    };
+    names
+        .iter()
+        .any(|name| run(dir, &["merge-base", "--is-ancestor", "HEAD", name]).is_ok())
+}
+
 /// A rebase, merge or similar that has not finished.
 pub fn unfinished(dir: &Path) -> Result<bool> {
     let git = git_dir(dir)?;

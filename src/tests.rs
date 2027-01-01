@@ -9,8 +9,9 @@ use std::process::{Child, Command, Stdio};
 use tempfile::TempDir;
 
 use crate::config::{Config, Days};
+use crate::git::{Pr, nothing_to_merge};
 use crate::remove::remove;
-use crate::scan::{Item, Kind, Scope, scan};
+use crate::scan::{Item, Kind, Scope, scan, unmerged};
 
 struct Lab {
     _dir: TempDir,
@@ -48,13 +49,28 @@ impl Lab {
         path
     }
 
+    /// A worktree with no branch, and so no pull request, on a commit that `origin` has.
+    fn empty_worktree(&self, name: &str) -> PathBuf {
+        git(
+            &self.repo,
+            &["update-ref", "refs/remotes/origin/main", "main"],
+        );
+        let path = self.worktree(name);
+        git(&path, &["checkout", "-q", "--detach"]);
+        path
+    }
+
     fn items(&self) -> Vec<Item> {
+        self.items_idle_for(0)
+    }
+
+    fn items_idle_for(&self, worktree_days: u64) -> Vec<Item> {
         let config = Config {
             folders: vec![self.root.join("code")],
             agent_folders: vec![],
             update_check: false,
             days: Days {
-                worktrees: 0,
+                worktrees: worktree_days,
                 rust: 0,
                 caches: 0,
                 node_modules: 0,
@@ -138,6 +154,120 @@ fn worktree_without_a_merged_pr_should_not_be_ticked() {
     let lab = Lab::new();
     let path = lab.worktree("one");
     assert!(!lab.find(Kind::Worktree, &path).unwrap().ticked);
+}
+
+#[test]
+fn only_a_missing_pr_should_be_excused_by_having_no_commits() {
+    assert_eq!(unmerged(Pr::None, true), None);
+    assert_eq!(unmerged(Pr::None, false), Some("NOT MERGED"));
+    assert_eq!(unmerged(Pr::Merged, false), None);
+    for pr in [Pr::Open, Pr::Closed, Pr::MergedOther] {
+        assert_eq!(unmerged(pr, true), Some("NOT MERGED"));
+    }
+    assert_eq!(unmerged(Pr::Unknown, true), Some("PR UNKNOWN"));
+}
+
+#[test]
+fn worktree_without_commits_of_its_own_should_be_ticked() {
+    let lab = Lab::new();
+    let path = lab.empty_worktree("one");
+    let item = lab.find(Kind::Worktree, &path).unwrap();
+    assert_eq!((item.ticked, item.caution.as_deref()), (true, None));
+    assert!(item.notes.contains(&"no commits of its own".to_owned()));
+    remove(&item).unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn worktree_with_a_commit_of_its_own_should_not_be_ticked() {
+    let lab = Lab::new();
+    let path = lab.empty_worktree("one");
+    git(&path, &["checkout", "-q", "one"]);
+    commit(&path, "work");
+    // The branch keeps the commit, so the worktree is not blocked.
+    git(&path, &["checkout", "-q", "--detach"]);
+    let item = lab.find(Kind::Worktree, &path).unwrap();
+    assert_eq!(item.blocked, None);
+    assert_eq!(
+        (item.ticked, item.caution.as_deref()),
+        (false, Some("NOT MERGED"))
+    );
+}
+
+#[test]
+fn nothing_to_merge_should_follow_the_default_branch_of_origin() {
+    let lab = Lab::new();
+    assert!(!nothing_to_merge(&lab.repo));
+    let path = lab.empty_worktree("one");
+    assert!(nothing_to_merge(&path));
+    commit(&path, "work");
+    assert!(!nothing_to_merge(&path));
+    git(&path, &["update-ref", "refs/remotes/origin/dev", "HEAD"]);
+    assert!(!nothing_to_merge(&path));
+    git(
+        &path,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/dev",
+        ],
+    );
+    assert!(nothing_to_merge(&path));
+}
+
+#[test]
+fn recent_worktree_without_commits_should_not_be_ticked() {
+    let lab = Lab::new();
+    let path = lab.empty_worktree("one");
+    let items = lab.items_idle_for(2);
+    let item = items.iter().find(|i| i.paths.contains(&path)).unwrap();
+    assert_eq!(
+        (item.ticked, item.caution.as_deref()),
+        (false, Some("RECENT"))
+    );
+}
+
+#[test]
+fn worktree_without_commits_should_still_be_kept_while_in_use() {
+    let lab = Lab::new();
+    let path = lab.empty_worktree("one");
+    let mut program = Command::new("sleep")
+        .arg("30")
+        .current_dir(&path)
+        .spawn()
+        .unwrap();
+    let item = lab.find(Kind::Worktree, &path).unwrap();
+    program.kill().unwrap();
+    program.wait().unwrap();
+    assert_eq!(
+        (item.ticked, item.blocked.as_deref()),
+        (false, Some("open in sleep"))
+    );
+}
+
+#[test]
+fn worktree_without_commits_should_not_be_ticked_with_local_work() {
+    let lab = Lab::new();
+    let path = lab.empty_worktree("one");
+    let found = || {
+        let item = lab.find(Kind::Worktree, &path).unwrap();
+        (item.ticked, item.caution)
+    };
+    write(&path.join(".env"), "A=1");
+    assert_eq!(found(), (false, Some("LOCAL FILES".into())));
+    write(&path.join("new.txt"), "work");
+    assert_eq!(found(), (false, Some("1 UNCOMMITTED".into())));
+}
+
+#[test]
+fn commit_made_after_listing_should_keep_the_worktree() {
+    let lab = Lab::new();
+    let path = lab.empty_worktree("one");
+    git(&path, &["checkout", "-q", "one"]);
+    let item = lab.find(Kind::Worktree, &path).unwrap();
+    commit(&path, "work");
+    assert!(remove(&item).is_err());
+    assert!(path.exists());
 }
 
 #[test]

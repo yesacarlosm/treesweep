@@ -581,7 +581,11 @@ fn worktree(
         Some(_) => Pr::Unknown,
         None => Pr::None,
     };
+    let empty = pr == Pr::None && git::nothing_to_merge(root);
     item.notes.push(pr.label().to_owned());
+    if empty {
+        item.notes.push("no commits of its own".into());
+    }
     let private = &item.unsaved.local;
     if let Some((first, ..)) = private.first() {
         item.notes.push(format!(
@@ -606,15 +610,8 @@ fn worktree(
         Some("LOCAL FILES".into())
     } else if !item.unsaved.outputs.is_empty() {
         Some("CHECK FIRST".into())
-    } else if pr != Pr::Merged {
-        Some(
-            if pr == Pr::Unknown {
-                "PR UNKNOWN"
-            } else {
-                "NOT MERGED"
-            }
-            .into(),
-        )
+    } else if let Some(reason) = unmerged(pr, empty) {
+        Some(reason.into())
     } else if !item.is_old(config.days.worktrees) {
         Some("RECENT".into())
     } else {
@@ -623,6 +620,16 @@ fn worktree(
     item.blocked = worktree_block(root, record, procs)?.or_else(|| holds_other(walk));
     item.ticked = item.blocked.is_none() && item.caution.is_none();
     Ok(item)
+}
+
+/// Why the worktree's commits may still be needed. `empty` means it has none of its own.
+pub fn unmerged(pr: Pr, empty: bool) -> Option<&'static str> {
+    match pr {
+        Pr::Merged => None,
+        Pr::None if empty => None,
+        Pr::Unknown => Some("PR UNKNOWN"),
+        Pr::None | Pr::MergedOther | Pr::Open | Pr::Closed => Some("NOT MERGED"),
+    }
 }
 
 /// Reasons never to delete a worktree, checked when listing and again before deleting.

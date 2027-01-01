@@ -1,5 +1,5 @@
 //! Runs the real program with a stand-in for `gh`, to check what each answer
-//! from GitHub leads to. This rule is the only one that suggests a worktree.
+//! from GitHub leads to.
 
 #![allow(clippy::unwrap_used, reason = "a failed step should fail the test")]
 
@@ -209,6 +209,24 @@ fn closed_or_missing_pull_request_should_not_be_suggested() {
             "{answer}"
         );
     }
+}
+
+#[test]
+fn branch_without_commits_should_be_suggested_only_when_it_has_no_pull_request() {
+    let lab = Lab::new();
+    // As if the default branch on GitHub already held the worktree's commit.
+    git(
+        &lab.worktree,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    assert_eq!(verdict(&lab.list(Some("[]"))), (true, None));
+    for state in ["OPEN", "CLOSED"] {
+        let item = lab.list(Some(&format!("[{}]", pr(state, &lab.head()))));
+        assert_eq!(verdict(&item), (false, Some("NOT MERGED")), "{state}");
+    }
+    assert_eq!(verdict(&lab.list(None)), (false, Some("PR UNKNOWN")));
+    commit(&lab.worktree, "work");
+    assert_eq!(verdict(&lab.list(Some("[]"))), (false, Some("NOT MERGED")));
 }
 
 #[test]

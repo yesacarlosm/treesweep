@@ -68,7 +68,7 @@ Every worktree of a repository in those folders is found, wherever it is stored 
 
 | What | Ticked when |
 |---|---|
-| Worktrees | 2 days without activity, no uncommitted or local-only files, no output folder to check first, and the pull request is merged |
+| Worktrees | 2 days without activity, no uncommitted or local-only files, no output folder to check first, and the pull request is merged. Without a pull request, it must have no commits that are missing from the default branch on `origin`, as last fetched |
 | Rust `target` and Swift `.build`, also in projects outside git | 2 days without a build |
 | `.next`, `.turbo`, `.vite`, `.parcel-cache`, `.svelte-kit` and Python caches | 2 days without a change |
 | `node_modules` | 14 days without activity, and the project has a lockfile |
